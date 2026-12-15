@@ -790,7 +790,7 @@ ctrl+tab = reload_keymap
 
 struct Config {
     int lcd_div = -1, fps = -1, ui_dim = -1, scan = -1, trans = -1;
-    double bpm = -1, bright = -1, trans_len = -1, quit_hold = -1;
+    double bpm = -1, bright = -1, trans_len = -1;
     int cam_mirror = -1, cam_full = -1, cam_orientation = -1;
     double splash = -1;
     int rand_fx = -1, rand_cam = -1, preview = -1;
@@ -816,7 +816,6 @@ static void cfg_load(const std::string& path, Config& c) {
         else if (k == "transition_beats") c.trans_len = v;
         else if (k == "bpm") c.bpm = v;
         else if (k == "brightness") c.bright = v;
-        else if (k == "quit_hold") c.quit_hold = v;
         else if (k == "camera_mirror") c.cam_mirror = (int)v;
         else if (k == "camera_orientation") c.cam_orientation = (int)v;
         else if (k == "splash") c.splash = v;
@@ -1556,10 +1555,6 @@ static void ui_draw(uint16_t* px, const uint16_t* pv, const UiState& u, const La
         ui_rect(px, 0, 159, 282, 11, STRIP);
         ui_text(px, 3, 161, u.toast.substr(0, 45), HI);
     }
-    if (u.quit_prog > 0.0) {   // holding Esc: the strip fills red, and the app quits when it is full
-        ui_rect(px, 0, 160, (int)(UW * std::min(1.0, u.quit_prog)), 10, rgb565(150, 25, 25));
-        ui_text(px, 3, 161, "HOLD ESC TO QUIT", rgb565(255, 255, 255));
-    }
 }
 
 // ---------------------------------------------------------------- splash screen (CPU drawn, shown through the normal video path)
@@ -1672,7 +1667,7 @@ int main(int argc, char** argv) {
     bool cam_on = true, cam_fmt_set = false;
     std::string cam_cmd = cfg.cam_cmd;
     int cam_fmt = 1;
-    double quit_hold = 3.0; // Gh0st shell owns long Esc
+    constexpr double ESC_SHORT_LIMIT_MS = 3000.0; // OS owns long Esc; do not quit here
     std::string kbd_path;
     bool web_enable = false, web_lan = false;
     int web_port = 8765;
@@ -1795,8 +1790,10 @@ int main(int argc, char** argv) {
         for (const char* var : { "APPLAUNCH_LINUX_FBDEV_DEVICE", "LV_LINUX_FBDEV_DEVICE" })
             if (const char* v = getenv(var)) if (*v && fb_path.empty()) fb_path = v;
     if (bench > 0 && !splash_set) splash_s = 0;   // benchmarks measure the steady state
-    if (from_shell) printf("started by the shell: it hands over the keyboard and the panel, and nothing else sees the keys while this app is in front\n");
-    else printf("started outside the shell: keyboard input may belong to another app; use the Gh0st home screen\n");
+    if (runtime.mode == vjzero::Mode::Cardputer) {
+        if (from_shell) printf("started by Gh0st shell (shared keyboard and LCD)\n");
+        else printf("Cardputer standalone launch: keyboard may be shared; prefer Gh0st home screen\n");
+    }
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
 
@@ -1872,7 +1869,25 @@ int main(int argc, char** argv) {
     EGLContext egl_ctx = EGL_NO_CONTEXT;
     if (!headless) {
         if (card >= 0) SDL_SetHint("SDL_KMSDRM_DEVICE_INDEX", std::to_string(card).c_str());
-        if (SDL_Init(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+            const std::string error = SDL_GetError();
+            fprintf(stderr, "SDL_Init HDMI failed: %s\n", error.c_str());
+            // VJZERO_HDMI_FALLBACK_V1: retry in known-good offscreen mode.
+            // A new process avoids using an incompletely initialized SDL/EGL state.
+            if (runtime.mode == vjzero::Mode::Cardputer && !headless) {
+                fprintf(stderr, "HDMI unavailable: restarting vjZero LCD-only; saved HDMI setting unchanged\n");
+                SDL_Quit();
+                std::vector<std::string> args;
+                for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
+                args.emplace_back("--headless");
+                std::vector<char*> av;
+                for (auto& arg : args) av.push_back(&arg[0]);
+                av.push_back(nullptr);
+                execv("/proc/self/exe", av.data());
+                perror("execv LCD fallback");
+            }
+            return 1;
+        }
         printf("SDL video driver: %s\n", SDL_GetCurrentVideoDriver());
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
@@ -2148,10 +2163,10 @@ int main(int argc, char** argv) {
     const char* blend_names[] = { "alpha", "add" };
     auto status = [&]() {
         Layer& l = layers[sel];
-        printf("layer %d | clip %d (%s) | op %.1f %s | fx dith %d pix %g chr %g cyc %d mono %s kal %g glt %g key %g | feedback %g | scan %d | bpm %.1f | lcd 1/%d\n",
+        printf("layer %d | clip %d (%s) | op %.1f %s | fx dith %d pix %g chr %g cyc %d mono %s kal %g glt %g key %g | feedback %g | scan %d | bpm %.1f | %s\n",
                sel + 1, l.clip, loops[l.clip].name.c_str(), l.opacity, blend_names[l.blend], (int)l.dither, PIXEL_V[l.pixel],
                CHROMA_V[l.chroma], (int)l.cycle, MONO_N[l.mono], KAL_V[l.kal], GLITCH_V[l.glitch], KEYOUT_V[l.key], FB_V[fbi],
-               (int)scan, bpm, lcd_div);
+               (int)scan, bpm, lcd.ok ? (std::string("lcd 1/") + std::to_string(lcd_div)).c_str() : "no LCD");
     };
     status();
 
@@ -2273,7 +2288,7 @@ int main(int argc, char** argv) {
         o << "# saved by the settings view; delete this file for defaults\n";
         o << "lcd_div = " << lcd_div << "\nfps = " << fps_cap << "\nui_dim = " << ui_dim << "\nbrightness = " << master_bright
           << "\nscanlines = " << (scan ? 1 : 0) << "\nbpm = " << bpm << "\ntransition = " << trans_mode_sel
-          << "\ntransition_beats = " << LEN_V[trans_len_i] << "\nquit_hold = " << quit_hold << "\nsplash = " << splash_s << "\nrandom_effects = " << rand_fx << "\nrandom_camera = " << (rand_cam ? 1 : 0) << "\npreview = " << preview_mode << "\n";
+          << "\ntransition_beats = " << LEN_V[trans_len_i] << "\nsplash = " << splash_s << "\nrandom_effects = " << rand_fx << "\nrandom_camera = " << (rand_cam ? 1 : 0) << "\npreview = " << preview_mode << "\n";
         if (cam_idx >= 0) o << "camera_orientation = " << cam.orientation << "\n";
         if (cam_idx >= 0) o << "camera_mirror = " << (cam.mirror ? 1 : 0) << "\ncamera_full_range = " << (cam.full_range ? 1 : 0) << "\n";
         if (cam_custom) o << "camera_cmd = " << cam_cmd << "\n";
@@ -2681,7 +2696,6 @@ int main(int argc, char** argv) {
 
     {
         static const int FPS_V[5] = { 15, 24, 30, 60, 0 };
-        static const double HOLD_V[5] = { 0.7, 1, 2, 3, 5 };
         settings.push_back({ "HDMI OUTPUT", [&]() { return std::string(hdmi_saved ? "ON / RESTART" : "OFF / RESTART"); },
                              [&](int) { hdmi_saved = !hdmi_saved; } });
         settings.push_back({ "HDMI MODE", [&]() { return std::to_string(hdmi_width) + "X" + std::to_string(hdmi_height) + " / RESTART"; },
@@ -2712,8 +2726,6 @@ int main(int argc, char** argv) {
         if (cam_idx >= 0) settings.push_back({ "RANDOM CAMERA", [&]() { return std::string(rand_cam ? "CAN APPEAR" : "NEVER"); }, [&](int) { rand_cam = !rand_cam; } });
         settings.push_back({ "SPLASH SCREEN", [&]() { char t[32]; snprintf(t, sizeof t, "%g SECONDS", splash_s); return std::string(splash_s > 0 ? t : "OFF"); },
                              [&](int d) { static const double SP_V[4] = { 0, 1.5, 2.5, 4 }; int i = 2; for (int k = 0; k < 4; k++) if (SP_V[k] == splash_s) i = k; splash_s = SP_V[(i + 4 + d) % 4]; } });
-        settings.push_back({ "HOLD ESC TO QUIT", [&]() { char t[32]; snprintf(t, sizeof t, "%g SECONDS", quit_hold); return std::string(t); },
-                             [&](int d) { int i = 0; for (int k = 0; k < 5; k++) if (HOLD_V[k] == quit_hold) i = k; quit_hold = HOLD_V[(i + 5 + d) % 5]; } });
     }
 
     // ---- the shell's link: it learns we speak version 2, keeps the screen on, and tells us when we are not in front
@@ -2811,7 +2823,7 @@ int main(int argc, char** argv) {
                     if (splash_on && ie.value == 1) { splash_skipped = true; continue; }   // the first key press only dismisses the splash
                     if (ie.code == 1) {   // Esc: a tap is its binding, holding it quits
                         if (ie.value == 1) { esc_down = true; esc_t0 = now_ms(); }
-                        else if (ie.value == 0 && esc_down) { esc_down = false; if (now_ms() - esc_t0 < quit_hold * 1000.0) handle_key(1, kbd.mods); }
+                        else if (ie.value == 0 && esc_down) { esc_down = false; if (now_ms() - esc_t0 < ESC_SHORT_LIMIT_MS) handle_key(1, kbd.mods); }
                         continue;
                     }
                     if (ie.value == 1) handle_key(ie.code, kbd.mods);
@@ -2820,7 +2832,7 @@ int main(int argc, char** argv) {
                 const ScriptEv& se = script[script_i++];
                 if (se.kind == 0) handle_key(se.code, se.mods);
                 else if (se.kind == 1) { esc_down = true; esc_t0 = now_ms(); }
-                else { esc_down = false; if (now_ms() - esc_t0 < quit_hold * 1000.0) handle_key(1, se.mods); }
+                else { esc_down = false; if (now_ms() - esc_t0 < ESC_SHORT_LIMIT_MS) handle_key(1, se.mods); }
             }
             // The shell handles the long-Esc indicator.
             // Long Esc is handled by Gh0st; SIGTERM triggers graceful shutdown.

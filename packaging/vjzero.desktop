@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=vjZero
+Comment=Low-fi live visual mixer
+Exec=/usr/bin/vjzero --mode cardputer --web
+Icon=/usr/share/icons/hicolor/128x128/apps/vjzero.png
+Terminal=false
+X-Gh0st-Background=true

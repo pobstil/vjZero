@@ -1,0 +1,53 @@
+# Compiled binaries and Debian packages
+/spike
+/vjzero
+*.o
+*.a
+*.so
+*.so.*
+*.deb
+*.core
+core
+core.*
+/build/
+/dist/
+/out/
+/buildmeta/
+
+# Local runtime settings, secrets and logs
+config.cfg
+keymap.cfg
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.token
+*.log
+*.pid
+
+# Media and private show data
+/loops/
+/scenes/
+/mixes/
+/shows/
+*.loop
+*.mp4
+*.mov
+*.mkv
+*.avi
+
+# Local backups and archives
+*.tar.gz
+*.zip
+*.bak
+*.backup
+/vjzero-release-records/
+
+# Python, macOS and editor artifacts
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.vscode/
+.idea/

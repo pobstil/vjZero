@@ -39,6 +39,7 @@
 #include <sys/socket.h>
 #include "vjzero_web.h"
 #include "vjzero_runtime.h"
+#include "vjzero_slave_forward.h"
 #include <cerrno>
 
 static const int W = 320, H = 180, NL = 4, NSC = 20;
@@ -796,6 +797,8 @@ struct Config {
     int rand_fx = -1, rand_cam = -1, preview = -1;
     int hdmi = -1, hdmi_width = -1, hdmi_height = -1, hdmi_hz = -1;
     std::string cam_cmd;
+    int slave_enabled = 0, slave_port = 8765;
+    std::string slave_host;
 };
 static void cfg_load(const std::string& path, Config& c) {
     std::ifstream f(path);
@@ -808,6 +811,9 @@ static void cfg_load(const std::string& path, Config& c) {
         std::string k = trim_str(line.substr(0, eq)), raw = trim_str(line.substr(eq + 1));
         double v = atof(raw.c_str());
         if (k == "camera_cmd") { c.cam_cmd = raw; continue; }
+        if (k == "slave_host") { c.slave_host = raw; continue; }
+        if (k == "slave_enabled") { c.slave_enabled = raw == "1" ? 1 : 0; continue; }
+        if (k == "slave_port") { c.slave_port = (int)v; continue; }
         if (k == "lcd_div") c.lcd_div = (int)v;
         else if (k == "fps") c.fps = (int)v;
         else if (k == "ui_dim") c.ui_dim = (int)v;
@@ -1678,6 +1684,9 @@ int main(int argc, char** argv) {
     std::string loop_set;
     std::string mix_mode = "auto";
     bool slave_snapshot = false;
+    std::string slave_host = cfg.slave_host, slave_token;
+    int slave_port = cfg.slave_port;
+    bool slave_enabled = cfg.slave_enabled == 1;
     bool hdmi_saved = cfg.hdmi == 1;
     int hdmi_width = cfg.hdmi_width > 0 ? cfg.hdmi_width : 1280;
     int hdmi_height = cfg.hdmi_height > 0 ? cfg.hdmi_height : 720;
@@ -1718,6 +1727,9 @@ int main(int argc, char** argv) {
         else if (a == "--set") loop_set = next();
         else if (a == "--mix-mode") mix_mode = next();
         else if (a == "--slave-snapshot") slave_snapshot = true;
+        else if (a == "--slave-host") { slave_host = next(); slave_enabled = true; }
+        else if (a == "--slave-port") slave_port = atoi(next());
+        else if (a == "--slave-token") slave_token = next();
         else if (a == "--loops") loops_dir = next();
         else if (a == "--scenes") scenes_dir = next();
         else if (a == "--mix") mix_path = next();
@@ -2142,6 +2154,8 @@ int main(int argc, char** argv) {
     struct Setting { std::string name; std::function<std::string()> get; std::function<void(int)> change; };
     std::vector<Setting> settings;
     int settings_sel = 0, guide_page = 0;
+    bool slave_text_edit = false, slave_edit_token = false;
+    std::string slave_edit_buffer;
     std::vector<GuideEntry> guide_entries;
     std::vector<std::string> guide_lines;
     std::vector<std::string> clip_keys;
@@ -2246,6 +2260,27 @@ int main(int argc, char** argv) {
         glDisable(GL_BLEND);
     };
 
+    // Background-only slave network I/O; local rendering never waits for HTTP.
+    vjzero::SlaveForwarder slave_forward;
+    int slave_octet = 0;
+    auto slave_ip_parts = [&]() {
+        std::array<int,4> p{{192,168,1,60}};
+        unsigned a,b,c,d;
+        if (sscanf(slave_host.c_str(), "%u.%u.%u.%u", &a,&b,&c,&d)==4 &&
+            a<=255 && b<=255 && c<=255 && d<=255) p={{(int)a,(int)b,(int)c,(int)d}};
+        return p;
+    };
+    // The token lives in a separate private file, never in config.cfg.
+    if (slave_token.empty()) {
+        std::ifstream secret(config_dir + "/slave.token");
+        if (secret) std::getline(secret, slave_token);
+        slave_token = trim_str(slave_token);
+    }
+    if (runtime.mode == vjzero::Mode::Cardputer && slave_enabled && !slave_host.empty()) {
+        if (!slave_forward.start(slave_host, slave_port, slave_token))
+            fprintf(stderr, "slave forwarding disabled: invalid configuration\n");
+        else printf("native slave forwarding enabled\n");
+    }
     // ---- key map and actions
     std::vector<std::string> km_warn;
     {
@@ -2296,10 +2331,27 @@ int main(int argc, char** argv) {
         if (cam_idx >= 0) o << "camera_orientation = " << cam.orientation << "\n";
         if (cam_idx >= 0) o << "camera_mirror = " << (cam.mirror ? 1 : 0) << "\ncamera_full_range = " << (cam.full_range ? 1 : 0) << "\n";
         if (cam_custom) o << "camera_cmd = " << cam_cmd << "\n";
+        o << "slave_enabled = " << (slave_enabled ? 1 : 0) << "\n"
+          << "slave_host = " << slave_host << "\n"
+          << "slave_port = " << slave_port << "\n";
         o << "hdmi = " << (hdmi_saved ? 1 : 0) << "\n"
           << "hdmi_width = " << hdmi_width << "\n"
           << "hdmi_height = " << hdmi_height << "\n"
           << "hdmi_hz = " << hdmi_hz << "\n";
+    };
+    auto save_slave_token = [&]() -> bool {
+        const std::string path = config_dir + "/slave.token";
+        const std::string temp = path + ".tmp";
+        int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return false;
+        fchmod(fd, 0600);
+        const std::string data = slave_token + "\n";
+        bool ok = write(fd, data.data(), data.size()) == (ssize_t)data.size();
+        if (ok) ok = fsync(fd) == 0;
+        if (close(fd) != 0) ok = false;
+        if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
+        if (!ok) unlink(temp.c_str());
+        return ok;
     };
     auto finish_transition_now = [&]() {
         if (trans_active) { apply_scene(trans_snap); live_scene = trans_live_idx; trans_active = false; }
@@ -2313,7 +2365,50 @@ int main(int argc, char** argv) {
         pending = -1; pending_go = false; cue_custom = false;
         begin_transition(snap, idx, trans_mode_sel, LEN_V[trans_len_i]);
     };
+    // Snapshot reconciliation using the existing absolute-value API.
+    // Full-state replay is serialized through the background queue. This is
+    // not an atomic transaction and is intentionally rate-limited.
+    double last_snapshot_ms = -1e9;
+    bool snapshot_pending = true;
+    auto queue_live_snapshot = [&]() {
+        if (!slave_enabled || slave_host.empty() ||
+            pending >= 0 || cue_custom || trans_active ||
+            now_ms() - last_snapshot_ms < 3000.0) return false;
+        const char* keys[8] = {"dither","pixel","chroma","cycle",
+                                "mono","kal","glitch","key"};
+        auto value = [](const Layer& x,int k)->int {
+            switch(k) {case 0:return x.dither;case 1:return x.pixel;
+              case 2:return x.chroma;case 3:return x.cycle;
+              case 4:return x.mono;case 5:return x.kal;
+              case 6:return x.glitch;default:return x.key;}
+        };
+        for(int i=0;i<NL;i++) {
+            const Layer& l=layers[i];
+            auto emit=[&](const std::string& key,int v) {
+                return slave_forward.enqueue(("live_"+key).c_str(),i*1000+v);
+            };
+            if(l.clip>=0 && l.clip<real_loops && !emit("clip",l.clip)) return false;
+            if(!emit("opacity",std::max(0,std::min(100,(int)lroundf(l.opacity*100.f)))))return false;
+            if(!emit("blend",l.blend))return false;
+            for(int k=0;k<8;k++)if(!emit(keys[k],value(l,k)))return false;
+            if(!slave_forward.enqueue("state_mute",i*1000+(layer_muted[i]?1:0)))return false;
+        }
+        last_snapshot_ms=now_ms();
+        printf("slave snapshot queued: four live layers\n");
+        return true;
+    };
+    bool action_from_web = false;
     auto do_action = [&](const Binding& bd) {
+        const bool forward_local = !action_from_web;
+        const int pending_before = pending;
+        const bool go_before = pending_go;
+        const bool cue_before = cue_custom;
+        const int edit_layer_before = sel;
+        const bool editing_cue_before = pending >= 0 || cue_custom;
+        Layer before_layers[NL];
+        for (int i=0;i<NL;i++) copy_params(before_layers[i], (editing_cue_before ? cue : layers)[i]);
+        bool before_muted[NL];
+        for (int i=0;i<NL;i++) before_muted[i]=layer_muted[i];
         Layer* tgt = (pending >= 0 || cue_custom) ? cue : layers;   // edits go to the staged look while there is one
         Layer& l = tgt[sel];
         int n = (int)bd.arg;
@@ -2534,6 +2629,51 @@ int main(int argc, char** argv) {
             case A_QUIT: g_quit = 1; break;
             default: break;
         }
+        // Publish absolute post-action values. Random commands must never be
+        // re-randomized on the slave. Keep staged cue and live state distinct.
+        if (forward_local) {
+            if (bd.act == A_SCENE && pending >= 0 && pending != pending_before)
+                slave_forward.enqueue("scene", pending + 1);
+            else if (bd.act == A_CUE_LIVE)
+                slave_forward.enqueue("cue_live", 0);
+            else if (bd.act == A_COMMIT && !go_before && pending_go)
+                slave_forward.enqueue("commit", 0);
+            else if (bd.act == A_COMMIT_NOW &&
+                     (pending_before >= 0 || cue_before) && pending < 0 && !cue_custom)
+                slave_forward.enqueue("commit_now", 0);
+            else if (bd.act != A_SCENE && bd.act != A_COMMIT &&
+                     bd.act != A_COMMIT_NOW && bd.act != A_SCENE_GO) {
+                const bool is_cue = pending >= 0 || cue_custom;
+                Layer* after = is_cue ? cue : layers;
+                const char* prefix = is_cue ? "cue_" : "live_";
+                const char* fxnames[8] = {"dither","pixel","chroma","cycle",
+                                          "mono","kal","glitch","key"};
+                auto fxval = [](const Layer& x,int k)->int {
+                    switch(k) {case 0:return x.dither;case 1:return x.pixel;
+                      case 2:return x.chroma;case 3:return x.cycle;
+                      case 4:return x.mono;case 5:return x.kal;
+                      case 6:return x.glitch;default:return x.key;}
+                };
+                for(int i=0;i<NL;i++) {
+                    const Layer& a=after[i];const Layer& b=before_layers[i];
+                    auto emit=[&](const std::string& key,int val) {
+                        slave_forward.enqueue((std::string(prefix)+key).c_str(),i*1000+val);
+                    };
+                    if(a.clip!=b.clip && a.clip>=0 && a.clip<real_loops)
+                        emit("clip",a.clip);
+                    if(fabsf(a.opacity-b.opacity)>0.0001f)
+                        emit("opacity",std::max(0,std::min(100,(int)lroundf(a.opacity*100.f))));
+                    if(a.blend!=b.blend)emit("blend",a.blend);
+                    for(int k=0;k<8;k++)if(fxval(a,k)!=fxval(b,k))
+                        emit(fxnames[k],fxval(a,k));
+                    if(layer_muted[i]!=before_muted[i])
+                        slave_forward.enqueue("state_mute",i*1000+(layer_muted[i]?1:0));
+                }
+                if (sel != edit_layer_before) slave_forward.enqueue("layer",sel+1);
+            }
+        }
+        if (forward_local && (bd.act==A_RANDOM_LAYER || bd.act==A_RANDOM_FX ||
+                              bd.act==A_RANDOM_ALL)) snapshot_pending=true;
         if (show_status) status();
         if (show_status) {
             const Layer& shown = ((pending >= 0 || cue_custom) ? cue : layers)[sel];
@@ -2585,6 +2725,38 @@ int main(int argc, char** argv) {
                    n, sync_target_beat, (unsigned long long)sync_sequence);
             return true;
         }
+        // Absolute state commands: n = layer_index*1000 + value.
+        // Separate live and cue targets prevent unintended edits to output.
+        if (name.rfind("live_",0)==0 || (name.rfind("cue_",0)==0 && name!="cue_live") || name=="state_mute") {
+            const int li=n/1000, val=n%1000;
+            if(n<0 || li<0 || li>=NL) return false;
+            if(name=="state_mute") {
+                if(val>1)return false;
+                layer_muted[li]=val!=0;
+                printf("remote: mute layer=%d value=%d applied\n",li+1,val);
+                fflush(stdout);
+                return true;
+            }
+            const bool target_cue=name.rfind("cue_",0)==0;
+            if(target_cue && !(pending>=0 || cue_custom))return false;
+            Layer& dest=(target_cue?cue:layers)[li];
+            const std::string key=name.substr(target_cue?4:5);
+            if(key=="clip") {if(val>=real_loops)return false;dest.clip=val;dest.last_clip=-1;dest.last_frame=-1;}
+            else if(key=="opacity") {if(val>100)return false;dest.opacity=val/100.f;}
+            else if(key=="blend") {if(val>1)return false;dest.blend=val;}
+            else if(key=="dither") {if(val>1)return false;dest.dither=val;}
+            else if(key=="pixel") {if(val>3)return false;dest.pixel=val;}
+            else if(key=="chroma") {if(val>3)return false;dest.chroma=val;}
+            else if(key=="cycle") {if(val>1)return false;dest.cycle=val;}
+            else if(key=="mono") {if(val>4)return false;dest.mono=val;}
+            else if(key=="kal") {if(val>3)return false;dest.kal=val;}
+            else if(key=="glitch") {if(val>3)return false;dest.glitch=val;}
+            else if(key=="key") {if(val>3)return false;dest.key=val;}
+            else return false;
+            printf("remote: %s layer=%d value=%d applied\n",name.c_str(),li+1,val);
+            fflush(stdout);
+            return true;
+        }
         static const std::map<std::string, Act> allowed = {
             {"scene",A_SCENE},{"scene_save",A_SCENE_SAVE},{"layer",A_LAYER},{"commit",A_COMMIT},
             {"commit_now",A_COMMIT_NOW},{"clear_staged",A_CLEAR_STAGED},{"cue_live",A_CUE_LIVE},
@@ -2628,7 +2800,13 @@ int main(int argc, char** argv) {
             toast("L"+std::to_string(sel+1)+" CLIP -> "+loops[n].name);
             return true;
         }
-        Binding bd;bd.act=it->second;bd.arg=n;do_action(bd);return true;
+        Binding bd;bd.act=it->second;bd.arg=n;
+        action_from_web = true;
+        do_action(bd);
+        action_from_web = false;
+        printf("remote: action %s n=%d accepted\n",name.c_str(),n);
+        fflush(stdout);
+        return true;
     };
     auto escape_json=[](const std::string& x){std::string o;for(unsigned char c:x){if(c=='"'||c=='\\')o+='\\';if(c>=32&&c<127)o+=(char)c;else if(c<32)o+=' ';}return o;};
     auto web_status=[&]()->std::string {
@@ -2714,6 +2892,28 @@ int main(int argc, char** argv) {
 
     {
         static const int FPS_V[5] = { 15, 24, 30, 60, 0 };
+        if (runtime.mode == vjzero::Mode::Cardputer) {
+            settings.push_back({ "SLAVE CONTROL", [&]() {
+                return std::string(slave_enabled ? "ON / RESTART" : "OFF / RESTART");
+            }, [&](int) { slave_enabled = !slave_enabled; } });
+            settings.push_back({ "SLAVE ADDRESS", [&]() {
+                return slave_host.empty() ? std::string("ENTER TO EDIT") : slave_host + " / ENTER";
+            }, [&](int) { toast("PRESS ENTER TO EDIT SLAVE ADDRESS"); } });
+            settings.push_back({ "SLAVE TOKEN", [&]() {
+                return slave_token.empty() ? std::string("NOT SET / ENTER") : std::string("******** / ENTER");
+            }, [&](int) { toast("PRESS ENTER TO EDIT SLAVE TOKEN"); } });
+            settings.push_back({ "SLAVE LINK", [&]() {
+                if (!slave_enabled) return std::string("OFF");
+                if (slave_forward.successes() == 0)
+                    return slave_forward.errors() ? std::string("NO RESPONSE") : std::string("WAITING FOR ACTION");
+                return std::string("OK ") + std::to_string(slave_forward.successes()) +
+                       " ERR " + std::to_string(slave_forward.errors()) +
+                       " DROP " + std::to_string(slave_forward.dropped());
+            }, [&](int) {} });
+            settings.push_back({ "SLAVE PORT", [&]() {
+                return std::to_string(slave_port) + " / RESTART";
+            }, [&](int d) { slave_port = std::max(1024, std::min(65535, slave_port + d)); } });
+        }
         settings.push_back({ "HDMI OUTPUT", [&]() { return std::string(hdmi_saved ? "ON / RESTART" : "OFF / RESTART"); },
                              [&](int) { hdmi_saved = !hdmi_saved; } });
         settings.push_back({ "HDMI MODE", [&]() { return std::to_string(hdmi_width) + "X" + std::to_string(hdmi_height) + " / RESTART"; },
@@ -2839,6 +3039,70 @@ int main(int argc, char** argv) {
                     int bit = mod_bit(ie.code);
                     if (bit) { if (ie.value) kbd.mods |= bit; else kbd.mods &= ~bit; continue; }
                     if (splash_on && ie.value == 1) { splash_skipped = true; continue; }   // the first key press only dismisses the splash
+                    if (slave_text_edit) {
+                        if (ie.value != 1) continue;
+                        if (ie.code == KEY_ESC) {
+                            slave_text_edit = false;
+                            slave_edit_buffer.clear();
+                            toast("SLAVE EDIT CANCELLED");
+                            continue;
+                        }
+                        if (ie.code == KEY_BACKSPACE) {
+                            if (!slave_edit_buffer.empty()) slave_edit_buffer.pop_back();
+                        } else if (ie.code == KEY_ENTER) {
+                            bool valid = !slave_edit_buffer.empty();
+                            if (slave_edit_token) {
+                                valid = valid && slave_edit_buffer.size() >= 12 && slave_edit_buffer.size() <= 128;
+                                for(char ch:slave_edit_buffer)
+                                    if (ch < 33 || ch > 126 || ch == '\r' || ch == '\n') valid = false;
+                                if (valid) {
+                                    const std::string old = slave_token;
+                                    slave_token = slave_edit_buffer;
+                                    if (!save_slave_token()) { slave_token = old; valid = false; }
+                                }
+                            } else {
+                                in_addr parsed{};
+                                valid = valid && inet_pton(AF_INET,slave_edit_buffer.c_str(),&parsed)==1;
+                                if (valid) { slave_host=slave_edit_buffer; save_config(); }
+                            }
+                            if (valid) {
+                                slave_text_edit=false;
+                                slave_edit_buffer.clear();
+                                toast("SLAVE SETTINGS SAVED / RESTART");
+                            } else toast("INVALID INPUT / TRY AGAIN");
+                            continue;
+                        } else {
+                            char ch = 0;
+                            const bool shifted = (kbd.mods & 1) != 0;
+                            if (ie.code >= KEY_1 && ie.code <= KEY_9) ch = char('1' + ie.code - KEY_1);
+                            else if (ie.code == KEY_0) ch='0';
+                            else if (ie.code == KEY_DOT) ch='.';
+                            else if (ie.code == KEY_MINUS) ch=shifted?'_':'-';
+                            else if (ie.code == KEY_SLASH) ch='/';
+                            else {
+                                static const char* keys="qwertyuiopasdfghjklzxcvbnm";
+                                static const int codes[]={KEY_Q,KEY_W,KEY_E,KEY_R,KEY_T,KEY_Y,KEY_U,KEY_I,KEY_O,KEY_P,KEY_A,KEY_S,KEY_D,KEY_F,KEY_G,KEY_H,KEY_J,KEY_K,KEY_L,KEY_Z,KEY_X,KEY_C,KEY_V,KEY_B,KEY_N,KEY_M};
+                                for(int i=0;i<26;i++) if(ie.code==codes[i]) { ch=keys[i];break; }
+                                if(shifted && ch)ch=(char)toupper((unsigned char)ch);
+                            }
+                            if (ch && slave_edit_buffer.size() < (slave_edit_token?128u:15u))
+                                slave_edit_buffer.push_back(ch);
+                        }
+                        toast(slave_edit_token ? "TOKEN: " + slave_edit_buffer + " (ENTER SAVE)" :
+                              "IP: " + slave_edit_buffer + " (ENTER SAVE)");
+                        continue;
+                    }
+                    if (lcd_view == 4 && ie.value == 1 && ie.code == KEY_ENTER &&
+                        settings_sel >= 0 && settings_sel < (int)settings.size()) {
+                        const std::string name = settings[settings_sel].name;
+                        if (name == "SLAVE ADDRESS" || name == "SLAVE TOKEN") {
+                            slave_text_edit=true;
+                            slave_edit_token=name == "SLAVE TOKEN";
+                            slave_edit_buffer=slave_edit_token ? std::string() : slave_host;
+                            toast(slave_edit_token ? "TOKEN: TYPE NEW TOKEN" : "IP: " + slave_edit_buffer);
+                            continue;
+                        }
+                    }
                     if (ie.code == 1) {   // Esc: a tap is its binding, holding it quits
                         if (ie.value == 1) { esc_down = true; esc_t0 = now_ms(); }
                         else if (ie.value == 0 && esc_down) { esc_down = false; if (now_ms() - esc_t0 < ESC_SHORT_LIMIT_MS) handle_key(1, kbd.mods); }
@@ -2870,8 +3134,13 @@ int main(int argc, char** argv) {
             apply_scene(trans_snap);
             live_scene = trans_live_idx;
             trans_active = false;
+            snapshot_pending=true;
             if (trans_live_idx >= 0) printf("scene %d live\n", trans_live_idx + 1); else printf("the staged look is live\n");
         }
+        // Reconcile after transition completion and significant random changes.
+        // Retry only enqueueing a fresh current snapshot; never replay old takes.
+        if (!trans_active && snapshot_pending && queue_live_snapshot())
+            snapshot_pending=false;
         int bar_now = (int)floor(beat / 4.0);
         bool bar_edge = bar_now != last_bar;
         last_bar = bar_now;
@@ -3114,6 +3383,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    slave_forward.stop();
     all_st.print("SUMMARY", (now_ms() - t0) / 1000.0);
     cam.stop();
     fbcon_unbind(false);

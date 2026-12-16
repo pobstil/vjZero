@@ -1,103 +1,76 @@
 # vjZero
 
-**Current checkpoint:** `0.1.0~test3`, 15 December 2026. Experimental, device-tested on M5Stack CardputerZero running Gh0st OS. Not yet a general-purpose Raspberry Pi release.
+**Development checkpoint: `v0.1.0-test9h` (16 December 2026)**
 
-vjZero is a low-fi, four-layer C++/OpenGL ES VJ instrument. One ARM64 application is intended to run on a CardputerZero or a normal Raspberry Pi, with optional remote/slave operation. **vjZero Web** is a separate, unified browser application for offline Studio preparation and live control.
+vjZero is a low-fi, four-layer live video mixer for the M5Stack CardputerZero and ARM64 Raspberry Pi hardware. The same C++ application runs in Cardputer, standalone and slave modes. The Cardputer can control a Pi slave over a trusted local network without a browser or Python follower.
 
-## Status at this checkpoint
+> **Status:** Experimental, working device-tested checkpoint, not a production release. The `test9h` tag records the working development baseline. Some output, reconnection and deployment behaviours remain provisional.
 
-| Area | Evidence / status |
-|---|---|
-| ARM64 package | `vjzero_0.1.0~test3_arm64.deb` successfully built/installed and reported working on the CardputerZero. |
-| Gh0st launcher | Works with a direct executable `Exec=/usr/bin/vjzero --mode cardputer --web`; `Exec=env ...` prevented discovery. |
-| LCD, keyboard, scenes, camera, web control | User-tested in the current development line. App switching/return also tested. |
-| HDMI | 1280×720 at 60 Hz; 60.0 fps in a busy four-layer test, with LCD preview. Requires the **temporary kernel boot override** `video=HDMI-A-1:1280x720@60e` to reliably select 720p. |
-| HDMI settings | On/Off, 720p/1080p and 30/60 Hz saved in `config.cfg`; automatic DRM card 0 selection on CardputerZero verified from direct launch. App-only DRM modesetting is **not yet proven**. |
-| Loop sets and mixes | `--set` and `--mix-mode` were present in the latest merged development branch. Verify the exact source used for the installed package before claiming these options in test3. |
-| Standalone/slave on standard Pi | Runtime-mode scaffolding exists; independent hardware and sync tests outstanding. |
-| 8Encoder | Paused. I²C tests affected the shared keyboard bus. Do not run hardware polling in this checkpoint. |
+## What works
 
-**Source provenance warning:** test3 was created by *repacking the already built test2 binary*, not recompiling C++. Before tagging GitHub, verify that the source in the repository reproduces the installed binary's behaviour. A Git tag describes a source snapshot; a working `.deb` alone does not prove which local `spike.cpp` produced it.
+- Four-layer video playback, scenes, dissolves, effects, tempo and mix controls.
+- Cardputer LCD, keyboard, camera and Gh0st app switching/return.
+- Optional HDMI output; the startup fallback allows LCD operation if HDMI initialisation fails. HDMI operation with and without the former kernel override has been reported working, but mode selection and error-free presentation across displays have not been comprehensively validated.
+- Native Cardputer-to-Pi forwarding of scenes, layer controls and resulting clip/opacity/effect changes. The four live layers were confirmed matching after randomisation in testing.
+- Authenticated slave HTTP API, diagnostic logging and an editable slave address/token in the Cardputer Settings.
+- ARM64 `.deb` built using Debian 13 in Docker on an Apple Silicon Mac and installed on CardputerZero and Pi Zero 2 W.
 
-## Repository layout to keep
+## Repository layout
 
 ```text
-vjzero/
-  README.md                  # this document
-  docs/
-    CURRENT_STATE.md         # precise inventory, paths, release gates
-    CLEANUP_AND_GITHUB.md   # safe tidy and snapshot process
-  src/
-    spike.cpp                # exact source used to build the tested binary
-    vjzero_web.h             # embedded legacy control UI / API
-    vjzero_runtime.h         # hardware-mode selection
-  packaging/
-    build-deb.sh             # source -> ARM64 .deb (needs verification)
-    tidy_vjzero_deb.sh      # test2 -> test3 repack, archival only
-    vjzero.desktop           # direct Exec, Gh0st-compatible
-    vjzero.png               # original app icon
-  tests/                     # only tests actually retained and run
-  .gitignore
+src/spike.cpp                  Main C++ application
+src/vjzero_web.h               Embedded HTTP API / legacy web interface
+src/vjzero_runtime.h           Runtime-mode detection
+src/vjzero_slave_forward.h     Asynchronous slave HTTP forwarding
+packaging/build-deb.sh        Debian ARM64 package builder
+packaging/vjzero.desktop      Gh0st / desktop launcher
+packaging/vjzero.png          App icon
+build.sh                      Local C++ build
+docs/CURRENT_STATE.md         Architecture, file locations and known limitations
+docs/USER_GUIDE.md            Using vjZero on both devices
+docs/NEXT_DEVELOPMENT.md      Handover and next increments
+Dockerfile                    Debian ARM64 build environment
 ```
 
-Do **not** rename the executable's source file just for aesthetics until the build script is updated and tested. `spike.cpp` is an implementation filename; installed binary and package are `vjzero`.
+## Build ARM64 `.deb` on an Apple Silicon Mac
 
-## Build dependencies
-
-On Debian 13 arm64 / Gh0st OS:
+With Docker Desktop running, from the repository root:
 
 ```sh
-sudo apt install build-essential pkg-config dpkg-dev binutils libsdl2-dev libgles-dev libegl-dev
+docker build --platform linux/arm64 -t vjzero-builder .
+docker run --rm --platform linux/arm64 \
+  -v "$PWD:/workspace" -w /workspace vjzero-builder \
+  sh -c 'VERSION=0.1.0~test9h ./packaging/build-deb.sh'
 ```
 
-Build a test executable from the repository root:
+Use a **new higher version** for any later candidate; do not overwrite the tagged build. Inspect package metadata and payload before installing:
 
 ```sh
-g++ -O2 -std=c++17 -Wall -Wextra -pthread -o spike src/spike.cpp \
-  $(pkg-config --cflags --libs sdl2 glesv2 egl) -Isrc
+dpkg-deb --info vjzero_0.1.0~test9h_arm64.deb
+dpkg-deb --contents vjzero_0.1.0~test9h_arm64.deb
 ```
 
-The **source-to-.deb** script belongs in `packaging/build-deb.sh`. Do not confuse it with `tidy_vjzero_deb.sh`, which only repackages an existing `.deb`. The last validated build used `dpkg-shlibdeps` to resolve runtime dependencies and `dpkg-deb` to assemble the package. See `docs/CURRENT_STATE.md` for the installed paths and checks.
+The package installs `/usr/bin/vjzero`, the Gh0st launcher under `/usr/share/APPLaunch/applications/`, a standard desktop launcher and the icon. It does not include your personal media or configuration.
 
-## Installation and launcher
+## Runtime paths
 
-The installed binary is `/usr/bin/vjzero`. Gh0st discovers the desktop entry at `/usr/share/APPLaunch/applications/vjzero.desktop`; standard desktops use `/usr/share/applications/vjzero.desktop`. Both should be owned by the `.deb`, not installed manually.
+| Data | Default location |
+|---|---|
+| Main configuration | `~/.config/vjzero/config.cfg` |
+| Keymap | `~/.config/vjzero/keymap.cfg` |
+| Slave API token | `~/.config/vjzero/slave.token` (private, `0600`) |
+| Loop media | `~/.local/share/vjzero/loops/` |
+| Scenes | `~/.local/share/vjzero/scenes/` |
+| Mixes | `~/.local/share/vjzero/mixes/` |
 
-```ini
-[Desktop Entry]
-Type=Application
-Name=vjZero
-Comment=Low-fi live visual mixer
-Exec=/usr/bin/vjzero --mode cardputer --web
-Icon=/usr/share/icons/hicolor/128x128/apps/vjzero.png
-Terminal=false
-X-Gh0st-Background=true
-```
+XDG environment variables may override base config/data directories. Keep tokens, personal media, show data and `.deb` files out of the source repository.
 
-Do not restore the legacy `install_app.sh`: its `Exec=.../spike --headless` suppresses HDMI and conflicts with package ownership. Do not use `Exec=env ...` in the Gh0st launcher; that form was not discovered on the tested system.
+## Documentation
 
-## User data
+- [User guide](docs/USER_GUIDE.md)
+- [Current technical state](docs/CURRENT_STATE.md)
+- [Next development handover](docs/NEXT_DEVELOPMENT.md)
 
-- `~/.config/vjzero/config.cfg`: persistent settings, including HDMI.
-- `~/.config/vjzero/keymap.cfg`: keyboard mapping.
-- `~/.local/share/vjzero/loops/`: `.loop` assets, optionally in named sets.
-- `~/.local/share/vjzero/scenes/`: saved scenes.
-- `~/.local/share/vjzero/mixes/`: playlists, including `default.mix` when supplied.
+## Development principles
 
-No personal media or configuration belongs in the `.deb` or public Git repository. Back up the working directories separately.
-
-## Known limitations
-
-- HDMI mode is currently stabilized by a system boot parameter, not independently by vjZero's SDL/KMSDRM mode selection.
-- Embedded web control remains in the C++ application. The separate vjZero Web Studio/Remote is a prototype.
-- The generic Pi standalone/slave and show-bundle workflow are not release-validated.
-- The official Gh0st source and package audit still needs to be run against the exact release snapshot.
-
-## Next work
-
-1. Freeze the exact test3 source and record checksums of source, package and installed executable.
-2. Validate source-to-.deb reproducibility, launcher and non-root Gh0st lifecycle.
-3. Replace the temporary HDMI kernel workaround with reliable app-controlled DRM mode selection.
-4. Test the same package on a standard ARM64 Pi, including slave mode.
-5. Consolidate vjZero Web Studio + Live, and implement validated show bundles and synchronisation.
-6. Revisit 640×360, WLED and 8Encoder only after the core release is stable.
+Keep the latest tested package as rollback. Make one focused change per branch, build on the Mac, test Cardputer and Pi slave, then merge and tag only after validation. Prioritise reliable performance over frame-perfect synchronisation. vjZero Web is a separate Studio + Live preparation/control application; the device remains independently playable.

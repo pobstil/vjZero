@@ -2156,6 +2156,10 @@ int main(int argc, char** argv) {
     if (mix_start && mix_mode == "auto") { mix_on = true; mix_idx = -1; mix_bars_left = 1; printf("mix starts on the first bar\n"); }
     std::vector<uint16_t> pv_top(320 * 170), ui_buf(320 * 170);
     double bpm = start_bpm, beat = 0.0;
+    // Test7: local renderer-beat scheduled take, not network clock synchronisation.
+    int sync_scene = -1;
+    uint64_t sync_sequence = 0;
+    double sync_target_beat = -1.0;
     std::vector<double> taps;
     Stats win_st, all_st;
     double t0 = now_ms(), last = t0, win_start = t0, prev_tot = 16.7;
@@ -2571,6 +2575,16 @@ int main(int argc, char** argv) {
         else printf("web control: http://%s:%d (LAN requires --web-token)\n", web_lan ? "DEVICE-IP" : "127.0.0.1", web_port);
     }
     auto web_action = [&](const std::string& name, int n) -> bool {
+        if (name == "sync_take_next_bar") {
+            if (n < 1 || n > NSC || !scenes[n - 1].valid ||
+                sync_scene >= 0 || trans_active || paused) return false;
+            sync_scene = n - 1;
+            sync_target_beat = (floor(beat / 4.0) + 1.0) * 4.0;
+            ++sync_sequence;
+            printf("sync local: scene %d scheduled for beat %.0f (seq %llu)\n",
+                   n, sync_target_beat, (unsigned long long)sync_sequence);
+            return true;
+        }
         static const std::map<std::string, Act> allowed = {
             {"scene",A_SCENE},{"scene_save",A_SCENE_SAVE},{"layer",A_LAYER},{"commit",A_COMMIT},
             {"commit_now",A_COMMIT_NOW},{"clear_staged",A_CLEAR_STAGED},{"cue_live",A_CUE_LIVE},
@@ -2639,6 +2653,10 @@ int main(int argc, char** argv) {
         j<<"],\"effects\":["<<int(l.dither)<<','<<l.pixel<<','<<l.chroma<<','<<int(l.cycle)<<','<<l.mono<<','<<l.kal<<','<<l.glitch<<','<<l.key<<"],\"clips\":[";
         for(size_t i=0;i<loops.size();i++){if(i)j<<',';j<<'"'<<escape_json(loops[i].name)<<'"';}
         j<<"]";
+        j<<",\"sync_local\":{\"v\":1,\"beat\":"<<beat
+         <<",\"pending_scene\":"<<(sync_scene + 1)
+         <<",\"target_beat\":"<<sync_target_beat
+         <<",\"sequence\":"<<sync_sequence<<"}";
         if (slave_snapshot) {
             j<<",\"slave_snapshot\":{\"v\":1,\"at_beat\":"<<beat
              <<",\"scene\":"<<live_scene+1<<",\"cue\":"<<pending+1
@@ -2838,6 +2856,14 @@ int main(int argc, char** argv) {
             // Long Esc is handled by Gh0st; SIGTERM triggers graceful shutdown.
         }
         beat += dt * bpm / 60.0;
+        // Execute on the renderer thread using the SAME beat as the compositor.
+        // Defer if a transition is active, rather than interrupting it.
+        if (sync_scene >= 0 && beat >= sync_target_beat && !trans_active) {
+            const int target = sync_scene;
+            sync_scene = -1;
+            sync_target_beat = -1.0;
+            start_transition(target, trans_mode_sel, LEN_V[trans_len_i]);
+        }
 
         // ---- finish a transition that has run its length, then handle bar edges (staged scene, mix)
         if (trans_active && (beat - trans_start) / trans_len >= 1.0) {

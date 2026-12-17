@@ -122,3 +122,11 @@ Compare `live`, each layer's `name`, `opacity`, `muted`, and `effects`. Values c
 - Keep the slave on a trusted LAN with authentication enabled.
 - Avoid running multiple controllers simultaneously.
 - Record the version and observed behaviour when reporting a regression.
+
+### 9. Test10a verification and compatibility
+
+- Confirm both effect banks and the bottom-screen feedback after regenerating the keymap.
+- Save and reload a scene using invert, posterize and strobe; confirm existing test9h scenes still load.
+- For master/slave use, install compatible builds on both devices and compare `/api/status` after changing new effect values.
+- Keep a known-working test9h package for rollback.
+- This remains an experimental performance build; synchronization is musical rather than frame-perfect.

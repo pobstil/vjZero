@@ -40,7 +40,7 @@ With Docker Desktop running, from the repository root:
 docker build --platform linux/arm64 -t vjzero-builder .
 docker run --rm --platform linux/arm64 \
   -v "$PWD:/workspace" -w /workspace vjzero-builder \
-  sh -c 'VERSION=0.1.0~test9h ./packaging/build-deb.sh'
+  sh -c 'VERSION=0.1.0~test10a ./packaging/build-deb.sh'
 ```
 
 Use a **new higher version** for any later candidate; do not overwrite the tagged build. Inspect package metadata and payload before installing:

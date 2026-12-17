@@ -353,7 +353,7 @@ static void evdev_open(Evdev& e, const std::string& forced, bool grab) {
 
 enum { M_SHIFT = 1, M_CTRL = 2, M_ALT = 4, M_FN = 8, M_SYM = 16 };
 enum Act { A_NONE, A_SCENE, A_SCENE_GO, A_SCENE_SAVE, A_CLIP, A_LAYER, A_LAYER_NEXT, A_LAYER_PREV, A_BANK_NEXT, A_BANK_PREV,
-           A_OPACITY_UP, A_OPACITY_DOWN, A_MUTE_LAYER, A_BLEND, A_FX, A_FX_BACK, A_FEEDBACK, A_SCAN, A_COMMIT, A_COMMIT_NOW,
+           A_OPACITY_UP, A_OPACITY_DOWN, A_MUTE_LAYER, A_BLEND, A_FX, A_FX_BACK, A_FX_RESET, A_FEEDBACK, A_SCAN, A_COMMIT, A_COMMIT_NOW,
            A_CLEAR_STAGED, A_TAP, A_VIEW_NEXT, A_PREVIEW_FULL, A_PANIC, A_BLACKOUT, A_TRANS_TYPE, A_TRANS_LEN, A_RESYNC,
            A_MIX_TOGGLE, A_MIX_PREV, A_MIX_NEXT, A_BPM, A_BRIGHTNESS, A_LCD_RATE, A_RELOAD, A_QUIT, A_BACK, A_VIEW_GUIDE, A_CAMERA, A_VIEW_SYSTEM, A_CLIP2, A_CLIP3, A_RANDOM_LAYER, A_RANDOM_FX, A_RANDOM_ALL, A_CUE_LIVE, A_CUE_DISPLAY };
 struct Binding { Act act = A_NONE; double arg = 0; };
@@ -363,7 +363,7 @@ static const struct { const char* name; Act act; } ACT_NAMES[] = {
     { "scene", A_SCENE }, { "scene_go", A_SCENE_GO }, { "scene_save", A_SCENE_SAVE }, { "clip", A_CLIP }, { "layer", A_LAYER },
     { "layer_next", A_LAYER_NEXT }, { "layer_prev", A_LAYER_PREV }, { "bank_next", A_BANK_NEXT }, { "bank_prev", A_BANK_PREV },
     { "opacity_up", A_OPACITY_UP }, { "opacity_down", A_OPACITY_DOWN }, { "mute_layer", A_MUTE_LAYER }, { "blend", A_BLEND },
-    { "fx", A_FX }, { "fx_back", A_FX_BACK }, { "feedback", A_FEEDBACK }, { "scan", A_SCAN }, { "commit", A_COMMIT },
+    { "fx", A_FX }, { "fx_back", A_FX_BACK }, { "fx_reset", A_FX_RESET }, { "feedback", A_FEEDBACK }, { "scan", A_SCAN }, { "commit", A_COMMIT },
     { "commit_now", A_COMMIT_NOW }, { "clear_staged", A_CLEAR_STAGED }, { "tap", A_TAP }, { "view_next", A_VIEW_NEXT },
     { "preview_full", A_PREVIEW_FULL }, { "panic", A_PANIC }, { "blackout", A_BLACKOUT }, { "transition_type", A_TRANS_TYPE },
     { "transition_len", A_TRANS_LEN }, { "resync", A_RESYNC }, { "mix_toggle", A_MIX_TOGGLE }, { "mix_prev", A_MIX_PREV },
@@ -372,7 +372,7 @@ static const struct { const char* name; Act act; } ACT_NAMES[] = {
     { "cue_live", A_CUE_LIVE }, { "cue_display", A_CUE_DISPLAY },
     { "random_layer", A_RANDOM_LAYER }, { "random_fx", A_RANDOM_FX }, { "random_all", A_RANDOM_ALL },
 };
-static const char* FX_NAMES[8] = { "dither", "pixelate", "chroma", "cycle", "tint", "kaleido", "glitch", "key" };
+static const char* FX_NAMES[11] = { "dither", "pixelate", "chroma", "cycle", "tint", "kaleido", "glitch", "key", "invert", "posterize", "strobe" };
 
 static const struct { const char* name; int code; } KEY_NAMES[] = {
     { "esc", 1 }, { "minus", 12 }, { "equal", 13 }, { "backspace", 14 }, { "tab", 15 }, { "leftbrace", 26 }, { "rightbrace", 27 },
@@ -471,7 +471,7 @@ static bool parse_action(const std::string& name, const std::string& arg, Bindin
         if (name != a.name) continue;
         b.act = a.act;
         if (a.act == A_FX || a.act == A_FX_BACK) {
-            for (int i = 0; i < 8; i++) if (arg == FX_NAMES[i]) { b.arg = i; return true; }
+            for (int i = 0; i < 11; i++) if (arg == FX_NAMES[i]) { b.arg = i; return true; }
             return false;
         }
         b.arg = arg.empty() ? 0 : atof(arg.c_str());
@@ -535,9 +535,24 @@ static std::string upper_str(std::string t) {
 static std::vector<std::string> build_guide(const std::vector<GuideEntry>& es) {
     struct Group { int sec, mods, first, last, pfirst, plast; std::string act; std::vector<std::string> args; };
     std::vector<Group> gs;
-    for (auto& e : es) {
+    auto section = [](const GuideEntry& e) {
+        const std::string k = upper_str(key_name(e.code));
+        if (e.mods & (M_CTRL | M_ALT | M_FN | M_SYM)) return 7;
+        bool shift = (e.mods & M_SHIFT) != 0;
+        if (k.size() != 1) return 7;
+        if (std::string("1234567890").find(k) != std::string::npos) return shift ? 1 : 0;
+        if (std::string("QWERTYUIOP").find(k) != std::string::npos) return shift ? 3 : 2;
+        if (std::string("ASDFGHJKL").find(k) != std::string::npos) return 4;
+        if (std::string("ZXCVBNM").find(k) != std::string::npos) return shift ? 6 : 5;
+        return 7;
+    };
+    std::vector<GuideEntry> ordered = es;
+    std::stable_sort(ordered.begin(), ordered.end(), [&](const GuideEntry& a, const GuideEntry& b) {
+        return section(a) < section(b);
+    });
+    for (auto& e : ordered) {
         int phys = 0, layer = layer_of(e.code, &phys);
-        int sec = layer == 0 ? (e.mods == 0 ? 0 : 1) : (layer == 1 ? 2 : 3);
+        int sec = section(e);
         if (!gs.empty()) {
             Group& g = gs.back();
             if (g.sec == sec && g.mods == e.mods && g.act == e.act && e.code == g.last + 1 && phys == g.plast + 1) {
@@ -547,9 +562,9 @@ static std::vector<std::string> build_guide(const std::vector<GuideEntry>& es) {
         }
         gs.push_back({ sec, e.mods, e.code, e.code, phys, phys, e.act, { e.arg } });
     }
-    static const char* titles[4] = { "= BASE KEYS =", "= WITH MODIFIERS =", "= FN LAYER =", "= SYM LAYER =" };
+    static const char* titles[8] = { "= SCENES =", "= SHIFT SCENES =", "= CLIPS =", "= SHIFT CLIPS =", "= A-L CONTROLS =", "= Z-M EFFECTS =", "= SHIFT EFFECTS =", "= OTHER / MODIFIERS =" };
     std::vector<std::string> out;
-    for (int sec = 0; sec < 4; sec++) {
+    for (int sec = 0; sec < 8; sec++) {
         bool any = false;
         for (auto& g : gs) {
             if (g.sec != sec) continue;
@@ -603,7 +618,7 @@ static std::vector<std::string> build_guide(const std::vector<GuideEntry>& es) {
     return out;
 }
 
-static const char* DEFAULT_KEYMAP = R"KM(# keymap version 7
+static const char* DEFAULT_KEYMAP = R"KM(# keymap version 10
 # vjZero key map. One binding per line:   [ctrl+][shift+][alt+][fn+][sym+]KEY = action [argument]
 # Base keys (digits, letters, esc, tab, enter, backspace, space): add fn+ or sym+ to bind them while Fn or Sym is held.
 # Keys that only exist through a keyboard layer (F1-F12, arrows, media, home/end/page keys, punctuation, keypad)
@@ -611,12 +626,12 @@ static const char* DEFAULT_KEYMAP = R"KM(# keymap version 7
 # gh0st OS keeps these for itself, so they are not bound here: Fn+K (app switcher), the brightness, volume and mute keys
 # (Fn+U I A S D), and holding Esc (quit).
 # Actions: camera, scene N, scene_go N, scene_save N, clip N, clip2 N, clip3 N, layer N, layer_next, layer_prev,
-#   bank_next, bank_prev, opacity_up, opacity_down, mute_layer, blend, fx NAME, fx_back NAME, feedback, scan, commit,
+#   bank_next, bank_prev, opacity_up, opacity_down, mute_layer, blend, fx NAME, fx_back NAME, fx_reset, feedback, scan, commit,
 #   commit_now, clear_staged, tap, view_next, view_system, view_guide, back, preview_full, panic, blackout,
 #   transition_type 0-5, transition_len BEATS, resync, mix_toggle, mix_prev, mix_next, bpm DELTA, brightness DELTA,
 #   lcd_rate, cue_live, cue_display, reload_keymap, random_layer, random_fx, random_all, quit
 # clip N is slot N of the current bank, clip2 N the same slot of the next bank, clip3 N of the bank after that.
-# fx names: dither pixelate chroma cycle tint kaleido glitch key.  Transition types: 0 cut, 1 dissolve, 2 dither, 3 pixelwipe, 4 flash, 5 glitch.
+# fx names: dither pixelate chroma cycle tint kaleido glitch key invert posterize strobe. fx_reset resets selected layer.  Transition types: 0 cut, 1 dissolve, 2 dither, 3 pixelwipe, 4 flash, 5 glitch.
 # Edit this file and press Ctrl+Tab to reload it while the app runs.
 
 # scenes: digits stage 1-10; shift+digits stage 11-20; ctrl+digits save 1-10; ctrl+shift+digits save 11-20
@@ -693,21 +708,27 @@ kp4 = clip3 8
 kp5 = clip3 9
 kp6 = clip3 10
 
-# output: A blackout, S dimmer, D brighter, F full-screen preview. Layers are chosen with the Fn arrows.
-a = blackout
-s = brightness -0.1
-d = brightness 0.1
-f = preview_full
+# A/S/D/F select four mixing layers; Shift+A / Shift+F cycle layers.
+a = layer 1
+s = layer 2
+d = layer 3
+f = layer 4
+shift+a = layer_next
+shift+f = layer_prev
 
-# active layer: G mute, H blend, J K opacity, L key out black
+# G-L: layer and global controls, with immediate on-screen feedback.
 g = mute_layer
 h = blend
 j = opacity_down
 k = opacity_up
 l = fx key
 shift+l = fx_back key
+shift+g = blackout
+shift+h = preview_full
+shift+j = brightness -0.1
+shift+k = brightness 0.1
 
-# effects on the active layer: bottom row (shift steps backwards)
+# Z-M: primary effect bank, one effect per physical key.
 z = fx dither
 x = fx pixelate
 c = fx chroma
@@ -715,13 +736,28 @@ v = fx cycle
 b = fx tint
 n = fx kaleido
 m = fx glitch
-shift+z = fx_back dither
-shift+x = fx_back pixelate
-shift+c = fx_back chroma
-shift+v = fx_back cycle
-shift+b = fx_back tint
-shift+n = fx_back kaleido
-shift+m = fx_back glitch
+
+# Shift+Z-M: second effects bank, matching Shift scenes and clips.
+shift+z = fx key
+shift+x = fx invert
+shift+c = fx posterize
+shift+v = fx strobe
+shift+b = feedback
+shift+n = scan
+shift+m = fx_reset
+
+# Reverse cycling uses Ctrl with the same key; original Fn arrows stay intact.
+ctrl+z = fx_back dither
+ctrl+x = fx_back pixelate
+ctrl+c = fx_back chroma
+ctrl+v = fx_back cycle
+ctrl+b = fx_back tint
+ctrl+n = fx_back kaleido
+ctrl+m = fx_back glitch
+ctrl+shift+z = fx_back key
+ctrl+shift+x = fx_back invert
+ctrl+shift+c = fx_back posterize
+ctrl+shift+v = fx_back strobe
 
 # transport: Tab steps through layers, gallery and scenes; Fn+H through the key guide and settings; Esc goes back
 enter = commit
@@ -1009,6 +1045,9 @@ static const char* FS_LAYER =
     "uniform float u_kal;\n"
     "uniform float u_glitch;\n"
     "uniform float u_key;\n"
+    "uniform float u_invert;\n"
+    "uniform float u_posterize;\n"
+    "uniform float u_strobe;\n"
     "uniform float u_rgb;\n"
     "float b2(vec2 p){ return mod(2.0*p.x + 3.0*p.y, 4.0); }\n"
     "float bayer4(vec2 p){ return 4.0*b2(mod(p,2.0)) + b2(mod(floor(p*0.5),2.0)); }\n"
@@ -1050,7 +1089,10 @@ static const char* FS_LAYER =
     "    float l = dot(c, vec3(0.299, 0.587, 0.114));\n"
     "    c = vec3(l) * u_tint;\n"
     "  }\n"
+    "  if (u_invert > 0.5) c = vec3(1.0) - c;\n"
+    "  if (u_posterize > 1.5) c = floor(c * (u_posterize - 1.0) + 0.5) / (u_posterize - 1.0);\n"
     "  float al = u_opacity;\n"
+    "  if (u_strobe > 0.5 && fract(u_time * u_strobe) >= 0.5) al = 0.0;\n"
     "  if (u_key > 0.0) {\n"
     "    float l = max(c.r, max(c.g, c.b));\n"
     "    al *= smoothstep(u_key, u_key + 0.08, l);\n"
@@ -1199,6 +1241,8 @@ static const float CHROMA_V[4] = { 0, 1, 2, 4 };
 static const float KAL_V[4] = { 0, 4, 6, 8 };
 static const float GLITCH_V[4] = { 0, 0.3f, 0.6f, 1.0f };
 static const float KEYOUT_V[4] = { 0, 0.05f, 0.15f, 0.3f };
+static const float POSTERIZE_V[4] = { 0, 4, 6, 8 };
+static const float STROBE_V[4] = { 0, 2, 4, 8 };
 static const float FB_V[4] = { 0, 0.8f, 0.9f, 0.95f };
 static const float TINT_V[5][3] = { { 1, 1, 1 }, { 0.25f, 1.0f, 0.35f }, { 1.0f, 0.65f, 0.12f }, { 0.3f, 0.9f, 1.0f }, { 1, 1, 1 } };
 static const char* MONO_N[5] = { "off", "green", "amber", "cyan", "white" };
@@ -1209,7 +1253,8 @@ struct Layer {
     int blend = 0;               // 0 alpha, 1 add
     int last_frame = -1, last_clip = -1;
     GLuint idx = 0, pal = 0;
-    int pixel = 0, chroma = 0, mono = 0, kal = 0, glitch = 0, key = 0;
+    int pixel = 0, chroma = 0, mono = 0, kal = 0, glitch = 0, key = 0, posterize = 0, strobe = 0;
+    bool invert = false;
     bool cycle = false, dither = false;
 };
 
@@ -1226,6 +1271,7 @@ struct MixEntry { int scene = 0, bars = 4, mode = 1; double beats = 4; };
 static void copy_params(Layer& d, const Layer& s) {
     d.clip = s.clip; d.opacity = s.opacity; d.blend = s.blend; d.pixel = s.pixel; d.chroma = s.chroma;
     d.mono = s.mono; d.kal = s.kal; d.glitch = s.glitch; d.key = s.key; d.cycle = s.cycle; d.dither = s.dither;
+    d.invert = s.invert; d.posterize = s.posterize; d.strobe = s.strobe;
 }
 
 static bool save_scene(const std::string& path, const Scene& sc, const std::vector<Loop>& loops) {
@@ -1236,7 +1282,8 @@ static bool save_scene(const std::string& path, const Scene& sc, const std::vect
         const Layer& l = sc.l[i];
         f << "layer " << i + 1 << " clip " << loops[l.clip].name << " opacity " << l.opacity << " blend " << l.blend
           << " pixel " << l.pixel << " chroma " << l.chroma << " mono " << l.mono << " kal " << l.kal
-          << " glitch " << l.glitch << " key " << l.key << " cycle " << (int)l.cycle << " dither " << (int)l.dither << "\n";
+          << " glitch " << l.glitch << " key " << l.key << " cycle " << (int)l.cycle << " dither " << (int)l.dither
+          << " invert " << (int)l.invert << " posterize " << l.posterize << " strobe " << l.strobe << "\n";
     }
     return (bool)f;
 }
@@ -1275,6 +1322,9 @@ static bool load_scene(const std::string& path, Scene& sc, const std::vector<Loo
                 else if (k == "key") l.key = ci(v, 3);
                 else if (k == "cycle") l.cycle = v > 0.5;
                 else if (k == "dither") l.dither = v > 0.5;
+                else if (k == "invert") l.invert = v > 0.5;
+                else if (k == "posterize") l.posterize = ci(v, 3);
+                else if (k == "strobe") l.strobe = ci(v, 3);
             }
         }
     }
@@ -1387,7 +1437,8 @@ struct UiState {
 static bool same_params(const Layer& a, const Layer& b) {
     return a.clip == b.clip && fabsf(a.opacity - b.opacity) < 1e-4f && a.blend == b.blend && a.pixel == b.pixel &&
            a.chroma == b.chroma && a.mono == b.mono && a.kal == b.kal && a.glitch == b.glitch && a.key == b.key &&
-           a.cycle == b.cycle && a.dither == b.dither;
+           a.cycle == b.cycle && a.dither == b.dither &&
+           a.invert == b.invert && a.posterize == b.posterize && a.strobe == b.strobe;
 }
 
 // view 0: video with a status strip | view 1: layer stack | view 2: scenes and mix. pv: 320x170 video frame or null.
@@ -1449,6 +1500,9 @@ static void ui_draw(uint16_t* px, const uint16_t* pv, const UiState& u, const La
             if (l.kal) { snprintf(b, sizeof b, "KAL%g", KAL_V[l.kal]); add(b); }
             if (l.glitch) { snprintf(b, sizeof b, "GLT%g", GLITCH_V[l.glitch]); add(b); }
             if (l.key) { snprintf(b, sizeof b, "KEY%g", KEYOUT_V[l.key]); add(b); }
+            if (l.invert) add("INV");
+            if (l.posterize) { snprintf(b, sizeof b, "POST%g", POSTERIZE_V[l.posterize]); add(b); }
+            if (l.strobe) { snprintf(b, sizeof b, "STR%g", STROBE_V[l.strobe]); add(b); }
             if (fx.empty()) fx = "NO FX";
             ui_text(px, 24, y0 + 10, fx, i == u.sel ? TXT : DIM);
         }
@@ -1705,7 +1759,8 @@ int main(int argc, char** argv) {
             puts("vjZero: ./spike --headless [--bench SECONDS] [--loops DIR] [--keymap FILE] [--script FILE]");
             puts("1-0 stage scenes 1-10; Shift+1-0 stage scenes 11-20; Ctrl+digits save scenes 1-10;");
             puts("Ctrl+Shift+digits save scenes 11-20. Enter takes cue on next bar; Shift+Enter immediately.");
-            puts("Q-P clips, Shift+Q-P next bank, Sym+Q-P following bank. Fn arrows select layers/banks.");
+            puts("Q-P clips, Shift+Q-P next bank, Sym+Q-P following bank. A/S/D/F select layers.");
+            puts("Z-M effects; Shift+Z-M second bank; Ctrl+effects reverse; Fn arrows navigate.");
             puts("Tab cycles live views; Fn+H cycles key guide/settings; Fn+Tab belongs to gh0st OS.");
             puts("Arrow keys change settings; Gh0st handles long Esc to quit.");
             puts("--headless LCD only; without it SDL/KMSDRM drives HDMI. --card N chooses DRM device.");
@@ -1996,7 +2051,8 @@ int main(int argc, char** argv) {
     GLint lFlip = LU("u_flip"), lIdx = LU("u_idx"), lPal = LU("u_pal"), lOp = LU("u_opacity"), lDith = LU("u_dither"),
           lTime = LU("u_time"), lPixel = LU("u_pixel"), lChroma = LU("u_chroma"), lCycle = LU("u_cycle"),
           lNcol = LU("u_ncol"), lMono = LU("u_mono"), lTint = LU("u_tint"), lKal = LU("u_kal"),
-          lGlitch = LU("u_glitch"), lKey = LU("u_key"), lRgb = LU("u_rgb");
+          lGlitch = LU("u_glitch"), lKey = LU("u_key"), lRgb = LU("u_rgb"),
+          lInvert = LU("u_invert"), lPosterize = LU("u_posterize"), lStrobe = LU("u_strobe");
     GLint fFlip = glGetUniformLocation(pFb, "u_flip"), fCur = glGetUniformLocation(pFb, "u_cur"),
           fPrev = glGetUniformLocation(pFb, "u_prev"), fAmt = glGetUniformLocation(pFb, "u_amt"),
           fZoom = glGetUniformLocation(pFb, "u_zoom");
@@ -2254,6 +2310,9 @@ int main(int argc, char** argv) {
             glUniform1f(lKal, KAL_V[l.kal]);
             glUniform1f(lGlitch, GLITCH_V[l.glitch]);
             glUniform1f(lKey, KEYOUT_V[l.key]);
+            glUniform1f(lInvert, l.invert ? 1.0f : 0.0f);
+            glUniform1f(lPosterize, POSTERIZE_V[l.posterize]);
+            glUniform1f(lStrobe, STROBE_V[l.strobe]);
             glBlendFunc(GL_SRC_ALPHA, l.blend ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
@@ -2303,7 +2362,7 @@ int main(int argc, char** argv) {
         for (auto& kv : m)
             if (kv.second.act == A_CLIP && kv.first.second == 0 && kv.second.arg >= 1 && kv.second.arg <= 10)
                 clip_keys[(int)kv.second.arg - 1] = upper_str(key_name(kv.first.first));
-        if (f && ss.str().find("keymap version 7") == std::string::npos)
+        if (f && ss.str().find("keymap version 10") == std::string::npos)
             printf("note: %s is from an older version (newer bindings such as the staged preview are missing); delete it to regenerate the defaults\n", keymap_path.c_str());
         for (auto& w : km_warn) fprintf(stderr, "%s: %s\n", keymap_path.c_str(), w.c_str());
         printf("key map: %zu bindings from %s\n", m.size(), f ? keymap_path.c_str() : "built-in defaults");
@@ -2374,13 +2433,14 @@ int main(int argc, char** argv) {
         if (!slave_enabled || slave_host.empty() ||
             pending >= 0 || cue_custom || trans_active ||
             now_ms() - last_snapshot_ms < 3000.0) return false;
-        const char* keys[8] = {"dither","pixel","chroma","cycle",
-                                "mono","kal","glitch","key"};
+        const char* keys[11] = {"dither","pixel","chroma","cycle",
+                                "mono","kal","glitch","key","invert","posterize","strobe"};
         auto value = [](const Layer& x,int k)->int {
             switch(k) {case 0:return x.dither;case 1:return x.pixel;
               case 2:return x.chroma;case 3:return x.cycle;
               case 4:return x.mono;case 5:return x.kal;
-              case 6:return x.glitch;default:return x.key;}
+              case 6:return x.glitch;case 7:return x.key;
+                      case 8:return x.invert;case 9:return x.posterize;default:return x.strobe;}
         };
         for(int i=0;i<NL;i++) {
             const Layer& l=layers[i];
@@ -2390,7 +2450,7 @@ int main(int argc, char** argv) {
             if(l.clip>=0 && l.clip<real_loops && !emit("clip",l.clip)) return false;
             if(!emit("opacity",std::max(0,std::min(100,(int)lroundf(l.opacity*100.f)))))return false;
             if(!emit("blend",l.blend))return false;
-            for(int k=0;k<8;k++)if(!emit(keys[k],value(l,k)))return false;
+            for(int k=0;k<11;k++)if(!emit(keys[k],value(l,k)))return false;
             if(!slave_forward.enqueue("state_mute",i*1000+(layer_muted[i]?1:0)))return false;
         }
         last_snapshot_ms=now_ms();
@@ -2486,7 +2546,7 @@ int main(int argc, char** argv) {
             }
             case A_OPACITY_UP: l.opacity = std::min(1.0f, l.opacity + 0.1f); show_status = true; break;
             case A_OPACITY_DOWN: l.opacity = std::max(0.0f, l.opacity - 0.1f); show_status = true; break;
-            case A_MUTE_LAYER: layer_muted[sel] = !layer_muted[sel]; printf("layer %d %s\n", sel + 1, layer_muted[sel] ? "muted" : "unmuted"); break;
+            case A_MUTE_LAYER: layer_muted[sel] = !layer_muted[sel]; printf("layer %d %s\n", sel + 1, layer_muted[sel] ? "muted" : "unmuted"); show_status = true; break;
             case A_BLEND: l.blend ^= 1; show_status = true; break;
             case A_FX: case A_FX_BACK: {
                 int d = bd.act == A_FX ? 1 : -1;
@@ -2499,12 +2559,20 @@ int main(int argc, char** argv) {
                     case 5: l.kal = (l.kal + 4 + d) % 4; break;
                     case 6: l.glitch = (l.glitch + 4 + d) % 4; break;
                     case 7: l.key = (l.key + 4 + d) % 4; break;
+                case 8: l.invert = !l.invert; break;
+                case 9: l.posterize = (l.posterize + 4 + d) % 4; break;
+                case 10: l.strobe = (l.strobe + 4 + d) % 4; break;
                     default: break;
                 }
                 show_status = true;
                 break;
             }
-            case A_FEEDBACK:
+            case A_FX_RESET:
+            l.dither = l.cycle = l.invert = false;
+            l.pixel = l.chroma = l.mono = l.kal = l.glitch = l.key = l.posterize = l.strobe = 0;
+            show_status = true;
+            break;
+        case A_FEEDBACK:
                 if (tgt == cue) cue_fb = (cue_fb + 1) % 4; else { fbi = (fbi + 1) % 4; fb_clear = true; }
                 show_status = true;
                 break;
@@ -2552,6 +2620,9 @@ int main(int argc, char** argv) {
                     lay.kal = chance(p) ? 1 + (int)(rng() % 3) : 0;
                     lay.glitch = chance(p) ? 1 + (int)(rng() % 3) : 0;
                     lay.key = chance(p * 0.6) ? 1 + (int)(rng() % 3) : 0;
+                    lay.invert = chance(p);
+                    lay.posterize = chance(p) ? 1 + (int)(rng() % 3) : 0;
+                    lay.strobe = chance(p * 0.3) ? 1 + (int)(rng() % 3) : 0;
                     lay.blend = chance(0.4) ? 1 : 0;
                 };
                 if (bd.act == A_RANDOM_ALL) {
@@ -2646,13 +2717,14 @@ int main(int argc, char** argv) {
                 const bool is_cue = pending >= 0 || cue_custom;
                 Layer* after = is_cue ? cue : layers;
                 const char* prefix = is_cue ? "cue_" : "live_";
-                const char* fxnames[8] = {"dither","pixel","chroma","cycle",
-                                          "mono","kal","glitch","key"};
+                const char* fxnames[11] = {"dither","pixel","chroma","cycle",
+                                          "mono","kal","glitch","key","invert","posterize","strobe"};
                 auto fxval = [](const Layer& x,int k)->int {
                     switch(k) {case 0:return x.dither;case 1:return x.pixel;
                       case 2:return x.chroma;case 3:return x.cycle;
                       case 4:return x.mono;case 5:return x.kal;
-                      case 6:return x.glitch;default:return x.key;}
+                      case 6:return x.glitch;case 7:return x.key;
+                      case 8:return x.invert;case 9:return x.posterize;default:return x.strobe;}
                 };
                 for(int i=0;i<NL;i++) {
                     const Layer& a=after[i];const Layer& b=before_layers[i];
@@ -2664,7 +2736,7 @@ int main(int argc, char** argv) {
                     if(fabsf(a.opacity-b.opacity)>0.0001f)
                         emit("opacity",std::max(0,std::min(100,(int)lroundf(a.opacity*100.f))));
                     if(a.blend!=b.blend)emit("blend",a.blend);
-                    for(int k=0;k<8;k++)if(fxval(a,k)!=fxval(b,k))
+                    for(int k=0;k<11;k++)if(fxval(a,k)!=fxval(b,k))
                         emit(fxnames[k],fxval(a,k));
                     if(layer_muted[i]!=before_muted[i])
                         slave_forward.enqueue("state_mute",i*1000+(layer_muted[i]?1:0));
@@ -2682,6 +2754,10 @@ int main(int argc, char** argv) {
                 toast(prefix + "L" + std::to_string(sel + 1) + " CLIP " + loops[shown.clip].name);
             else if (bd.act == A_LAYER || bd.act == A_LAYER_NEXT || bd.act == A_LAYER_PREV)
                 toast("LAYER " + std::to_string(sel + 1));
+            else if (bd.act == A_MUTE_LAYER)
+                toast("L" + std::to_string(sel + 1) + (layer_muted[sel] ? " MUTED" : " UNMUTED"));
+            else if (bd.act == A_BLEND)
+                toast(prefix + "L" + std::to_string(sel + 1) + " BLEND " + (shown.blend ? "ADD" : "ALPHA"));
             else if (bd.act == A_OPACITY_UP || bd.act == A_OPACITY_DOWN)
                 toast(prefix + "L" + std::to_string(sel + 1) + " OPACITY " + std::to_string((int)(shown.opacity * 100)) + "%");
             else if (bd.act == A_FX || bd.act == A_FX_BACK) {
@@ -2695,10 +2771,15 @@ int main(int argc, char** argv) {
                     case 5: amount = shown.kal; break;
                     case 6: amount = shown.glitch; break;
                     case 7: amount = shown.key; break;
+                    case 8: amount = shown.invert; break;
+                    case 9: amount = shown.posterize; break;
+                    case 10: amount = shown.strobe; break;
                 }
-                toast(prefix + "L" + std::to_string(sel + 1) + " " + FX_NAMES[std::max(0, std::min(7, n))]
+                toast(prefix + "L" + std::to_string(sel + 1) + " " + FX_NAMES[std::max(0, std::min(10, n))]
                       + " -> " + (amount ? ("LEVEL " + std::to_string(amount)) : "OFF"));
-            } else if (bd.act == A_FEEDBACK)
+            } else if (bd.act == A_FX_RESET)
+                toast(prefix + "L" + std::to_string(sel + 1) + " FX RESET");
+            else if (bd.act == A_FEEDBACK)
                 toast(prefix + "FEEDBACK -> " + std::to_string(tgt == cue ? cue_fb : fbi));
             else if (bd.act == A_SCAN)
                 toast(std::string("SCANLINES -> ") + (scan ? "ON" : "OFF"));
@@ -2752,6 +2833,9 @@ int main(int argc, char** argv) {
             else if(key=="kal") {if(val>3)return false;dest.kal=val;}
             else if(key=="glitch") {if(val>3)return false;dest.glitch=val;}
             else if(key=="key") {if(val>3)return false;dest.key=val;}
+            else if(key=="invert") {if(val>1)return false;dest.invert=val;}
+            else if(key=="posterize") {if(val>3)return false;dest.posterize=val;}
+            else if(key=="strobe") {if(val>3)return false;dest.strobe=val;}
             else return false;
             printf("remote: %s layer=%d value=%d applied\n",name.c_str(),li+1,val);
             fflush(stdout);
@@ -2763,7 +2847,7 @@ int main(int argc, char** argv) {
             {"tap",A_TAP},{"bpm",A_BPM},{"mix_toggle",A_MIX_TOGGLE},
             {"mix_prev",A_MIX_PREV},{"mix_next",A_MIX_NEXT},{"blackout",A_BLACKOUT},
             {"bank_next",A_BANK_NEXT},{"bank_prev",A_BANK_PREV},
-            {"feedback",A_FEEDBACK},{"scan",A_SCAN},{"fx",A_FX},
+            {"feedback",A_FEEDBACK},{"scan",A_SCAN},{"fx",A_FX},{"fx_reset",A_FX_RESET},
             {"random_layer",A_RANDOM_LAYER},{"random_fx",A_RANDOM_FX},{"random_all",A_RANDOM_ALL},
             {"mute_at",A_MUTE_LAYER},{"clip_index",A_CLIP},{"clip_slot",A_CLIP},{"opacity_set",A_OPACITY_UP}
         };
@@ -2772,7 +2856,7 @@ int main(int argc, char** argv) {
         if ((name=="layer"||name=="mute_at")&&(n<1||n>NL))return false;
         if (name=="clip_index"&&(n<0||n>=(int)loops.size()))return false;
         if (name=="clip_slot"&&(n<1||n>20))return false;
-        if (name=="fx"&&(n<0||n>7))return false;
+        if (name=="fx"&&(n<0||n>10))return false;
         if (name=="bpm"&&(n < -10 || n > 10))return false;
         if (name=="opacity_set"&&(n<0||n>=NL*101||n%101>100))return false;
         if (name=="bank_next" || name=="bank_prev") {
@@ -2828,7 +2912,7 @@ int main(int argc, char** argv) {
              <<",\"name\":\""<<escape_json(l.clip>=0&&l.clip<(int)loops.size()?loops[l.clip].name:"EMPTY")<<"\"}";
         }
         const Layer& l=active[sel];
-        j<<"],\"effects\":["<<int(l.dither)<<','<<l.pixel<<','<<l.chroma<<','<<int(l.cycle)<<','<<l.mono<<','<<l.kal<<','<<l.glitch<<','<<l.key<<"],\"clips\":[";
+        j<<"],\"effects\":["<<int(l.dither)<<','<<l.pixel<<','<<l.chroma<<','<<int(l.cycle)<<','<<l.mono<<','<<l.kal<<','<<l.glitch<<','<<l.key<<','<<int(l.invert)<<','<<l.posterize<<','<<l.strobe<<"],\"clips\":[";
         for(size_t i=0;i<loops.size();i++){if(i)j<<',';j<<'"'<<escape_json(loops[i].name)<<'"';}
         j<<"]";
         j<<",\"sync_local\":{\"v\":1,\"beat\":"<<beat
@@ -3403,7 +3487,7 @@ int main(int argc, char** argv) {
 }
 
 /*
-README (vjZero v7)
+README (vjZero test10)
 Build: ./build.sh
 LCD only on gh0st OS: ./spike --headless
 HDMI from SSH: sudo SDL_VIDEODRIVER=kmsdrm ./spike --card 0 --grab
@@ -3414,6 +3498,7 @@ Enter takes staged cue on next bar; Shift+Enter takes immediately.
 Q-P clips, Shift+Q-P next clip bank, Sym+Q-P following bank.
 Tab cycles layers/gallery/scenes; Fn+H cycles key guide/settings.
 Fn+Tab is reserved for gh0st OS app switching.
+Z-M effects; Shift+Z-M second effects bank; Ctrl+effect key reverses.
 Settings scroll with Fn up/down, adjust with Fn left/right; footer displays changes.
 Camera orientation defaults to 180 degrees and can be changed in Settings.
 Hold Esc to quit. Edit keymap.cfg and Ctrl+Tab reloads it.

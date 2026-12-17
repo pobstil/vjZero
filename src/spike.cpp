@@ -353,7 +353,7 @@ static void evdev_open(Evdev& e, const std::string& forced, bool grab) {
 
 enum { M_SHIFT = 1, M_CTRL = 2, M_ALT = 4, M_FN = 8, M_SYM = 16 };
 enum Act { A_NONE, A_SCENE, A_SCENE_GO, A_SCENE_SAVE, A_CLIP, A_LAYER, A_LAYER_NEXT, A_LAYER_PREV, A_BANK_NEXT, A_BANK_PREV,
-           A_OPACITY_UP, A_OPACITY_DOWN, A_MUTE_LAYER, A_BLEND, A_FX, A_FX_BACK, A_FX_RESET, A_FEEDBACK, A_SCAN, A_COMMIT, A_COMMIT_NOW,
+           A_OPACITY_UP, A_OPACITY_DOWN, A_MUTE_LAYER, A_SOLO_LAYER, A_SOLO_RESTORE, A_BLEND, A_FX, A_FX_BACK, A_FX_RESET, A_FEEDBACK, A_SCAN, A_COMMIT, A_COMMIT_NOW,
            A_CLEAR_STAGED, A_TAP, A_VIEW_NEXT, A_PREVIEW_FULL, A_PANIC, A_BLACKOUT, A_TRANS_TYPE, A_TRANS_LEN, A_RESYNC,
            A_MIX_TOGGLE, A_MIX_PREV, A_MIX_NEXT, A_BPM, A_BRIGHTNESS, A_LCD_RATE, A_RELOAD, A_QUIT, A_BACK, A_VIEW_GUIDE, A_CAMERA, A_VIEW_SYSTEM, A_CLIP2, A_CLIP3, A_RANDOM_LAYER, A_RANDOM_FX, A_RANDOM_ALL, A_CUE_LIVE, A_CUE_DISPLAY };
 struct Binding { Act act = A_NONE; double arg = 0; };
@@ -362,7 +362,7 @@ typedef std::map<std::pair<int, int>, Binding> KeyMap;
 static const struct { const char* name; Act act; } ACT_NAMES[] = {
     { "scene", A_SCENE }, { "scene_go", A_SCENE_GO }, { "scene_save", A_SCENE_SAVE }, { "clip", A_CLIP }, { "layer", A_LAYER },
     { "layer_next", A_LAYER_NEXT }, { "layer_prev", A_LAYER_PREV }, { "bank_next", A_BANK_NEXT }, { "bank_prev", A_BANK_PREV },
-    { "opacity_up", A_OPACITY_UP }, { "opacity_down", A_OPACITY_DOWN }, { "mute_layer", A_MUTE_LAYER }, { "blend", A_BLEND },
+    { "opacity_up", A_OPACITY_UP }, { "opacity_down", A_OPACITY_DOWN }, { "mute_layer", A_MUTE_LAYER }, { "solo_layer", A_SOLO_LAYER }, { "solo_restore", A_SOLO_RESTORE }, { "blend", A_BLEND },
     { "fx", A_FX }, { "fx_back", A_FX_BACK }, { "fx_reset", A_FX_RESET }, { "feedback", A_FEEDBACK }, { "scan", A_SCAN }, { "commit", A_COMMIT },
     { "commit_now", A_COMMIT_NOW }, { "clear_staged", A_CLEAR_STAGED }, { "tap", A_TAP }, { "view_next", A_VIEW_NEXT },
     { "preview_full", A_PREVIEW_FULL }, { "panic", A_PANIC }, { "blackout", A_BLACKOUT }, { "transition_type", A_TRANS_TYPE },
@@ -604,6 +604,7 @@ static std::vector<std::string> build_guide(const std::vector<GuideEntry>& es) {
             }
             static const struct { const char* from; const char* to; } SHORT[] = {
                 { "transition_type", "trans type" }, { "transition_len", "trans len" }, { "preview_full", "full preview" },
+                { "scan", "scanlines" }, { "solo_restore", "restore mix" }, { "solo_layer", "solo" },
                 { "reload_keymap", "reload map" }, { "scene_save", "save scene" }, { "scene_go", "go scene" },
             };
             std::string act = g.act;
@@ -611,14 +612,20 @@ static std::vector<std::string> build_guide(const std::vector<GuideEntry>& es) {
             for (auto& c : act) if (c == '_') c = ' ';
             if ((g.act == "fx" || g.act == "fx_back") && g.args.size() > 1) args = upper_str(g.args.front().substr(0, 3) + "-" + g.args.back().substr(0, 3));
             std::string line = label + "\t" + act + (args.empty() ? "" : " " + args);
-            if (line.size() > 27) line.resize(27);
+            if (line.size() > 27) {
+                // Keep action names visible, especially SCANLINES and RESTORE MIX.
+                const size_t available = label.size() < 26 ? 27 - label.size() - 1 : 0;
+                std::string detail = act + (args.empty() ? "" : " " + args);
+                if (detail.size() > available) detail.resize(available);
+                line = label + " " + detail;
+            }
             out.push_back(upper_str(line));
         }
     }
     return out;
 }
 
-static const char* DEFAULT_KEYMAP = R"KM(# keymap version 10
+static const char* DEFAULT_KEYMAP = R"KM(# keymap version 11
 # vjZero key map. One binding per line:   [ctrl+][shift+][alt+][fn+][sym+]KEY = action [argument]
 # Base keys (digits, letters, esc, tab, enter, backspace, space): add fn+ or sym+ to bind them while Fn or Sym is held.
 # Keys that only exist through a keyboard layer (F1-F12, arrows, media, home/end/page keys, punctuation, keypad)
@@ -708,13 +715,15 @@ kp4 = clip3 8
 kp5 = clip3 9
 kp6 = clip3 10
 
-# A/S/D/F select four mixing layers; Shift+A / Shift+F cycle layers.
+# A/S/D/F select four mixing layers; Shift+A/S/D/F solo, Shift+G restores the mix.
 a = layer 1
 s = layer 2
 d = layer 3
 f = layer 4
-shift+a = layer_next
-shift+f = layer_prev
+shift+a = solo_layer 1
+shift+s = solo_layer 2
+shift+d = solo_layer 3
+shift+f = solo_layer 4
 
 # G-L: layer and global controls, with immediate on-screen feedback.
 g = mute_layer
@@ -722,9 +731,7 @@ h = blend
 j = opacity_down
 k = opacity_up
 l = fx key
-shift+l = fx_back key
-shift+g = blackout
-shift+h = preview_full
+shift+g = solo_restore
 shift+j = brightness -0.1
 shift+k = brightness 0.1
 
@@ -745,19 +752,6 @@ shift+v = fx strobe
 shift+b = feedback
 shift+n = scan
 shift+m = fx_reset
-
-# Reverse cycling uses Ctrl with the same key; original Fn arrows stay intact.
-ctrl+z = fx_back dither
-ctrl+x = fx_back pixelate
-ctrl+c = fx_back chroma
-ctrl+v = fx_back cycle
-ctrl+b = fx_back tint
-ctrl+n = fx_back kaleido
-ctrl+m = fx_back glitch
-ctrl+shift+z = fx_back key
-ctrl+shift+x = fx_back invert
-ctrl+shift+c = fx_back posterize
-ctrl+shift+v = fx_back strobe
 
 # transport: Tab steps through layers, gallery and scenes; Fn+H through the key guide and settings; Esc goes back
 enter = commit
@@ -1549,9 +1543,18 @@ static void ui_draw(uint16_t* px, const uint16_t* pv, const UiState& u, const La
             ui_text(px, ax, y, act, TXT);
         }
     } else if (u.view == 4) {
-        ui_text(px, 4, 4, "SETTINGS", HI, 2);
-        ui_text(px, 4, 22, "UP/DOWN ARROW: ITEM    LEFT/RIGHT ARROW: VALUE", DIM);
         int n = u.settings ? (int)u.settings->size() : 0;
+        const std::string selected_name = n > 0 && u.settings_sel >= 0 && u.settings_sel < n
+            ? (*u.settings)[u.settings_sel].first : "";
+        const char* group = "DISPLAY";
+        if (selected_name == "TEMPO" || selected_name == "TRANSITION" || selected_name == "TRANSITION LENGTH" || selected_name == "STAGED PREVIEW") group = "PLAYBACK";
+        else if (selected_name == "RANDOM EFFECTS" || selected_name == "RANDOM CAMERA") group = "PERFORMANCE";
+        else if (selected_name == "CAMERA ORIENTATION" || selected_name == "CAMERA MIRROR") group = "CAMERA";
+        else if (selected_name.rfind("SLAVE ", 0) == 0) group = "NETWORK";
+        ui_text(px, 4, 4, "SETTINGS", HI, 2);
+        snprintf(b, sizeof b, "%s %d/%d", group, n ? u.settings_sel + 1 : 0, n);
+        ui_text(px, 150, 7, b, HI);
+        ui_text(px, 4, 22, "FN+F/X ITEM   FN+Z/C VALUE", DIM);
         const int rows = 10;
         int first = std::max(0, std::min(u.settings_sel - rows / 2, std::max(0, n - rows)));
         if (first > 0) ui_text(px, 300, 22, "^", HI);
@@ -2223,6 +2226,8 @@ int main(int argc, char** argv) {
     int shell_fd = -1;
     int clip_bank = 0;
     bool layer_muted[NL] = { false, false, false, false };
+    bool solo_active = false;
+    bool solo_saved_muted[NL] = { false, false, false, false };
     if (mix_start && mix_mode == "auto") { mix_on = true; mix_idx = -1; mix_bars_left = 1; printf("mix starts on the first bar\n"); }
     std::vector<uint16_t> pv_top(320 * 170), ui_buf(320 * 170);
     double bpm = start_bpm, beat = 0.0;
@@ -2362,7 +2367,7 @@ int main(int argc, char** argv) {
         for (auto& kv : m)
             if (kv.second.act == A_CLIP && kv.first.second == 0 && kv.second.arg >= 1 && kv.second.arg <= 10)
                 clip_keys[(int)kv.second.arg - 1] = upper_str(key_name(kv.first.first));
-        if (f && ss.str().find("keymap version 10") == std::string::npos)
+        if (f && ss.str().find("keymap version 11") == std::string::npos)
             printf("note: %s is from an older version (newer bindings such as the staged preview are missing); delete it to regenerate the defaults\n", keymap_path.c_str());
         for (auto& w : km_warn) fprintf(stderr, "%s: %s\n", keymap_path.c_str(), w.c_str());
         printf("key map: %zu bindings from %s\n", m.size(), f ? keymap_path.c_str() : "built-in defaults");
@@ -2546,7 +2551,34 @@ int main(int argc, char** argv) {
             }
             case A_OPACITY_UP: l.opacity = std::min(1.0f, l.opacity + 0.1f); show_status = true; break;
             case A_OPACITY_DOWN: l.opacity = std::max(0.0f, l.opacity - 0.1f); show_status = true; break;
-            case A_MUTE_LAYER: layer_muted[sel] = !layer_muted[sel]; printf("layer %d %s\n", sel + 1, layer_muted[sel] ? "muted" : "unmuted"); show_status = true; break;
+            case A_SOLO_LAYER: {
+                const int target = n - 1;
+                if (target < 0 || target >= NL) break;
+                if (!solo_active) {
+                    for (int i = 0; i < NL; ++i) solo_saved_muted[i] = layer_muted[i];
+                    solo_active = true;
+                }
+                for (int i = 0; i < NL; ++i) layer_muted[i] = (i != target);
+                sel = target;
+                toast("SOLO L" + std::to_string(target + 1));
+                show_status = true;
+                break;
+            }
+            case A_SOLO_RESTORE:
+                if (solo_active) {
+                    for (int i = 0; i < NL; ++i) layer_muted[i] = solo_saved_muted[i];
+                    solo_active = false;
+                    toast("PREVIOUS MIX RESTORED");
+                    show_status = true;
+                }
+                break;
+            case A_MUTE_LAYER:
+                // A manual mute while soloed becomes part of the restored mix.
+                if (solo_active) solo_saved_muted[sel] = !solo_saved_muted[sel];
+                else layer_muted[sel] = !layer_muted[sel];
+                toast("L" + std::to_string(sel + 1) + (solo_active ? (solo_saved_muted[sel] ? " MUTED ON RESTORE" : " UNMUTED ON RESTORE") : (layer_muted[sel] ? " MUTED" : " UNMUTED")));
+                show_status = true;
+                break;
             case A_BLEND: l.blend ^= 1; show_status = true; break;
             case A_FX: case A_FX_BACK: {
                 int d = bd.act == A_FX ? 1 : -1;
@@ -2754,8 +2786,7 @@ int main(int argc, char** argv) {
                 toast(prefix + "L" + std::to_string(sel + 1) + " CLIP " + loops[shown.clip].name);
             else if (bd.act == A_LAYER || bd.act == A_LAYER_NEXT || bd.act == A_LAYER_PREV)
                 toast("LAYER " + std::to_string(sel + 1));
-            else if (bd.act == A_MUTE_LAYER)
-                toast("L" + std::to_string(sel + 1) + (layer_muted[sel] ? " MUTED" : " UNMUTED"));
+            else if (bd.act == A_MUTE_LAYER) { /* specific mute toast already set */ }
             else if (bd.act == A_BLEND)
                 toast(prefix + "L" + std::to_string(sel + 1) + " BLEND " + (shown.blend ? "ADD" : "ALPHA"));
             else if (bd.act == A_OPACITY_UP || bd.act == A_OPACITY_DOWN)
@@ -2783,8 +2814,13 @@ int main(int argc, char** argv) {
                 toast(prefix + "FEEDBACK -> " + std::to_string(tgt == cue ? cue_fb : fbi));
             else if (bd.act == A_SCAN)
                 toast(std::string("SCANLINES -> ") + (scan ? "ON" : "OFF"));
-            else if (bd.act == A_RANDOM_LAYER || bd.act == A_RANDOM_FX || bd.act == A_RANDOM_ALL)
-                toast(prefix + (bd.act == A_RANDOM_ALL ? "ALL LAYERS RANDOMIZED" : "LAYER RANDOMIZED"));
+            else if (bd.act == A_SOLO_LAYER || bd.act == A_SOLO_RESTORE) { /* specific toast already set */ }
+            else if (bd.act == A_RANDOM_LAYER)
+                toast(prefix + "L" + std::to_string(sel + 1) + " CLIP + FX RANDOM");
+            else if (bd.act == A_RANDOM_FX)
+                toast(prefix + "L" + std::to_string(sel + 1) + " FX RANDOM");
+            else if (bd.act == A_RANDOM_ALL)
+                toast(prefix + "ALL LAYERS RANDOM");
             else toast(prefix + "CONTROL CHANGED");
         }
     };
@@ -3011,14 +3047,11 @@ int main(int argc, char** argv) {
         settings.push_back({ "UI DIM", [&]() { return std::to_string(ui_dim) + " OF 4"; }, [&](int d) { ui_dim = std::max(0, std::min(4, ui_dim + d)); } });
         settings.push_back({ "BRIGHTNESS", [&]() { return std::to_string((int)(master_bright * 100 + 0.5)) + "%"; },
                              [&](int d) { master_bright = (float)std::max(0.1, std::min(1.0, master_bright + 0.1 * d)); } });
-        settings.push_back({ "SCANLINES", [&]() { return std::string(scan ? "ON" : "OFF"); }, [&](int) { scan = !scan; } });
         settings.push_back({ "TEMPO", [&]() { char t[32]; snprintf(t, sizeof t, "%.1f BPM", bpm); return std::string(t); },
                              [&](int d) { bpm = std::max(30.0, std::min(300.0, bpm + d)); } });
         settings.push_back({ "TRANSITION", [&]() { return upper_str(TRANS_N[trans_mode_sel]); }, [&](int d) { trans_mode_sel = (trans_mode_sel + 6 + d) % 6; } });
         settings.push_back({ "TRANSITION LENGTH", [&]() { char t[32]; snprintf(t, sizeof t, "%g BEATS", LEN_V[trans_len_i]); return std::string(t); },
                              [&](int d) { trans_len_i = (trans_len_i + 5 + d) % 5; } });
-        settings.push_back({ "FEEDBACK", [&]() { char t[32]; snprintf(t, sizeof t, "%g", FB_V[fbi]); return std::string(FB_V[fbi] > 0 ? t : "OFF"); },
-                             [&](int d) { fbi = (fbi + 4 + d) % 4; fb_clear = true; } });
         if (cam_idx >= 0) settings.push_back({ "CAMERA ORIENTATION", [&]() { static const char* v[] = { "NORMAL", "MIRROR", "ROTATE 180", "FLIP VERTICAL" }; return std::string(v[cam.orientation]); }, [&](int d) { cam.orientation = (cam.orientation + 4 + d) % 4; } });
         if (cam_idx >= 0) settings.push_back({ "CAMERA MIRROR", [&]() { return std::string(cam.mirror ? "ON" : "OFF"); }, [&](int) { cam.mirror = !cam.mirror; } });
         settings.push_back({ "STAGED PREVIEW", [&]() { static const char* N[4] = { "AUTO", "SMALL PICTURE", "FULL SCREEN", "OFF" }; return std::string(N[preview_mode]); },
@@ -3028,6 +3061,16 @@ int main(int argc, char** argv) {
         if (cam_idx >= 0) settings.push_back({ "RANDOM CAMERA", [&]() { return std::string(rand_cam ? "CAN APPEAR" : "NEVER"); }, [&](int) { rand_cam = !rand_cam; } });
         settings.push_back({ "SPLASH SCREEN", [&]() { char t[32]; snprintf(t, sizeof t, "%g SECONDS", splash_s); return std::string(splash_s > 0 ? t : "OFF"); },
                              [&](int d) { static const double SP_V[4] = { 0, 1.5, 2.5, 4 }; int i = 2; for (int k = 0; k < 4; k++) if (SP_V[k] == splash_s) i = k; splash_s = SP_V[(i + 4 + d) % 4]; } });
+        auto settings_group = [](const std::string& name) {
+            if (name == "TEMPO" || name == "TRANSITION" || name == "TRANSITION LENGTH" || name == "STAGED PREVIEW") return 0;
+            if (name == "RANDOM EFFECTS" || name == "RANDOM CAMERA") return 1;
+            if (name == "CAMERA ORIENTATION" || name == "CAMERA MIRROR") return 2;
+            if (name.rfind("SLAVE ", 0) == 0) return 4;
+            return 3; // Display, HDMI, LCD, performance and UI options
+        };
+        std::stable_sort(settings.begin(), settings.end(), [&](const Setting& a, const Setting& b) {
+            return settings_group(a.name) < settings_group(b.name);
+        });
     }
 
     // ---- the shell's link: it learns we speak version 2, keeps the screen on, and tells us when we are not in front
